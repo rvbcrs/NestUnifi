@@ -88,7 +88,7 @@ De naam van de interface vind je met `ip -4 route show default`, achter het woor
 - **Camera's aan en uit.** Met de schakelaar op elke kaart kies je welke camera's NestUnifi doorgeeft. Voor een camera
   die uit staat, vraagt NestUnifi geen beeld op bij Google, en ze verdwijnt uit je netwerk; Protect toont haar als
   offline en neemt niet op. Naam, adres en wachtwoord blijven bewaard. De Nest-camera zelf blijft werken in Google
-  Home. Bij het schakelen haperen de andere camera's even.
+  Home. De andere camera's lopen gewoon door.
 - **Iconen voor beweging en geluid.** De beheerpagina toont een icoon in het beeld zolang er beweging of geluid is. Dit
   werkt zodra de Google-meldingen zijn ingesteld. Beweging meldt Google. Geluid meet NestUnifi zelf, omdat Google die
   melding in januari 2027 beëindigt: het vergelijkt het geluid met wat bij die camera gewoon is, zolang een recorder

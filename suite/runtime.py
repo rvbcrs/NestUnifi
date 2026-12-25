@@ -243,6 +243,14 @@ class Endpoint:
         self.path.unlink(missing_ok=True)
 
 
+def only_cameras(before, after):
+    """Whether two configurations of the bridge differ in their cameras and nothing else. The bridge takes that over while
+    it runs. Anything else it reads when it starts, and so it does its token file: a new Google link rewrites the
+    configuration without a change, to have the bridge started again."""
+    rest = lambda config: {k: v for k, v in config.items() if k != "cameras"}
+    return before is not None and before != after and rest(before) == rest(after)
+
+
 def loop():
     global stopping
     def finish(*_):
@@ -257,8 +265,7 @@ def loop():
     os.chown(EVENTS.parent, 10001, 10001)
     bridge = media = web = worker = None
     cams = {}
-    prior_status = prior_source = bridge_version = None
-    cameras = 0
+    prior_status = prior_source = bridge_version = bridge_config = None
     try:
         management, lan = networks()
         while not stopping:
@@ -273,12 +280,19 @@ def loop():
                               env=dict(os.environ, MTX_RTSPADDRESS="127.0.0.1:8554", MTX_HLSADDRESS="127.0.0.1:8888"))
             version = BRIDGE.stat().st_mtime_ns
             bridge_changed = version != bridge_version
+            update = False
             if bridge_changed:
-                cameras = sum(not c.get("paused") for c in json.loads(BRIDGE.read_bytes())["cameras"])
-                bridge_version = version
+                config = json.loads(BRIDGE.read_bytes())
+                update = only_cameras(bridge_config, config)
+                bridge_config, bridge_version = config, version
+            names = {c["name"] for c in bridge_config["cameras"] if not c.get("paused")}
             # The bridge exits without a Google link or a camera that is not paused. Until then there is nothing to run.
-            idle = not cameras or not TOKENS.exists()
-            if idle or bridge_changed or bridge is None or bridge.poll() is not None:
+            idle = not names or not TOKENS.exists()
+            if update and not idle and bridge is not None and bridge.poll() is None:
+                bridge.send_signal(signal.SIGHUP)  # The other cameras go on.
+                for name in sessions.keys() - names:
+                    sessions.pop(name, None)
+            elif idle or bridge_changed or bridge is None or bridge.poll() is not None:
                 stop(bridge)
                 EVENTS.unlink(missing_ok=True)  # What the previous bridge knew says nothing about the next one.
                 sessions.clear()
@@ -292,9 +306,8 @@ def loop():
             raw = SOURCE.read_bytes()
             if raw != prior_source or bridge_changed:
                 devices = {c["uuid"]:c for c in json.loads(raw)["devices"] if not c.get("paused")}
-                config = json.loads(BRIDGE.read_bytes())
-                motion_ips = {c["onvif"]["mac"].lower(): c["onvif"]["ip"] for c in config["cameras"]
-                              if config.get("events", {}).get("onvif") and c.get("event") is not None}
+                motion_ips = {c["onvif"]["mac"].lower(): c["onvif"]["ip"] for c in bridge_config["cameras"]
+                              if bridge_config.get("events", {}).get("onvif") and c.get("event") is not None}
                 for key in cams.keys() - devices.keys():
                     cams.pop(key).close()
                 for key, cam in devices.items():

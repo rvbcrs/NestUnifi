@@ -584,7 +584,7 @@ def change(action, req, live=None):
     onvif = read(ONVIF)
     label = name_input(req.get("name")) if action in ("rename", "add", "mixadd") else None
     before = {str(ONVIF): copy.deepcopy(onvif)}
-    bridge = media = None  # Each is written when it changed. A new bridge file restarts the bridge.
+    bridge = media = None  # Each is written when it changed.
     if action == "password":
         cam = camera(onvif, req.get("id"))
         password = password_input(req.get("password"))

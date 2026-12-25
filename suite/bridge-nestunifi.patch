@@ -1,17 +1,238 @@
+diff --git a/internal/cli/nestunifi.go b/internal/cli/nestunifi.go
+new file mode 100644
+index 0000000..28ae411
+--- /dev/null
++++ b/internal/cli/nestunifi.go
+@@ -0,0 +1,53 @@
++package cli
++
++// Additions for NestUnifi, where cameras are switched, added and removed while the others go on.
++
++import (
++	"context"
++	"slices"
++	"sync"
++
++	"github.com/ceb3/nest-to-ONVIF/internal/config"
++)
++
++// fleet runs every camera by itself, so that a changed list only touches the cameras that changed.
++type fleet struct {
++	run     func(context.Context, config.Camera)
++	running map[config.Camera]runningCamera
++	wg      sync.WaitGroup
++}
++
++type runningCamera struct {
++	stop context.CancelFunc
++	done chan struct{}
++}
++
++// set stops the cameras that are not in cams, or are different there, and starts the ones that do not run yet. It waits
++// for the stopped ones first: a changed camera must have ended its old connection to Google before the new one.
++func (f *fleet) set(ctx context.Context, cams []config.Camera) {
++	var stopped []chan struct{}
++	for cam, r := range f.running {
++		if !slices.Contains(cams, cam) {
++			r.stop()
++			stopped = append(stopped, r.done)
++			delete(f.running, cam)
++		}
++	}
++	for _, done := range stopped {
++		<-done
++	}
++	for _, cam := range cams {
++		if _, ok := f.running[cam]; ok {
++			continue
++		}
++		own, stop := context.WithCancel(ctx)
++		r := runningCamera{stop: stop, done: make(chan struct{})}
++		f.running[cam] = r
++		f.wg.Add(1)
++		go func() {
++			defer f.wg.Done()
++			defer close(r.done)
++			f.run(own, cam)
++		}()
++	}
++}
+diff --git a/internal/cli/nestunifi_test.go b/internal/cli/nestunifi_test.go
+new file mode 100644
+index 0000000..f298fa8
+--- /dev/null
++++ b/internal/cli/nestunifi_test.go
+@@ -0,0 +1,57 @@
++package cli
++
++import (
++	"context"
++	"sync"
++	"testing"
++	"time"
++
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++
++	"github.com/ceb3/nest-to-ONVIF/internal/config"
++)
++
++func TestChangedListLeavesTheOtherCamerasRunning(t *testing.T) {
++	var mu sync.Mutex
++	starts, active := map[string]int{}, map[string]int{}
++	f := fleet{running: map[config.Camera]runningCamera{}, run: func(ctx context.Context, cam config.Camera) {
++		mu.Lock()
++		starts[cam.Name]++
++		active[cam.DeviceID]++
++		assert.Equal(t, 1, active[cam.DeviceID], "one connection per device")
++		mu.Unlock()
++		<-ctx.Done()
++		time.Sleep(20 * time.Millisecond) // Telling Google takes a moment.
++		mu.Lock()
++		active[cam.DeviceID]--
++		mu.Unlock()
++	}}
++	seen := func(want map[string]int) {
++		t.Helper()
++		require.Eventually(t, func() bool {
++			mu.Lock()
++			defer mu.Unlock()
++			return assert.ObjectsAreEqual(want, starts)
++		}, time.Second, time.Millisecond)
++	}
++	garden, door := config.Camera{DeviceID: "1", Name: "Garden"}, config.Camera{DeviceID: "2", Name: "Door"}
++	ctx, cancel := context.WithCancel(t.Context())
++
++	f.set(ctx, []config.Camera{garden, door})
++	seen(map[string]int{"Garden": 1, "Door": 1})
++
++	f.set(ctx, []config.Camera{garden}) // off
++	assert.Equal(t, 0, active["2"])
++	f.set(ctx, []config.Camera{door, garden}) // on again
++	seen(map[string]int{"Garden": 1, "Door": 2})
++
++	renamed := door
++	renamed.Name = "Front door"
++	f.set(ctx, []config.Camera{garden, renamed})
++	seen(map[string]int{"Garden": 1, "Door": 2, "Front door": 1})
++
++	cancel()
++	f.wg.Wait()
++	assert.Equal(t, map[string]int{"1": 0, "2": 0}, active)
++}
 diff --git a/internal/cli/serve.go b/internal/cli/serve.go
-index ef3d0a4..db12103 100644
+index ef3d0a4..8b658ce 100644
 --- a/internal/cli/serve.go
 +++ b/internal/cli/serve.go
-@@ -58,7 +58,7 @@ func RunServe(ctx context.Context, cfgPath, tokenPath string) error {
- 	sup := supervisor.New(cfg.Cameras, func(cam config.Camera) (supervisor.Runner, error) {
+@@ -5,8 +5,10 @@ import (
+ 	"fmt"
+ 	"log/slog"
+ 	"os"
++	"os/signal"
+ 	"path/filepath"
+ 	"sync"
++	"syscall"
+ 
+ 	"github.com/ceb3/nest-to-ONVIF/internal/config"
+ 	"github.com/ceb3/nest-to-ONVIF/internal/events"
+@@ -28,8 +30,12 @@ func logLevelFromEnv() slog.Level {
+ 	return level
+ }
+ 
+-// RunServe runs every configured camera until the process is signalled.
++// RunServe runs every configured camera until the process is signalled. On SIGHUP it reads the list of cameras again.
+ func RunServe(ctx context.Context, cfgPath, tokenPath string) error {
++	reload := make(chan os.Signal, 1)
++	signal.Notify(reload, syscall.SIGHUP)
++	defer signal.Stop(reload)
++
+ 	cfg, err := config.Load(cfgPath)
+ 	if err != nil {
+ 		return err
+@@ -55,14 +61,18 @@ func RunServe(ctx context.Context, cfgPath, tokenPath string) error {
+ 
+ 	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: logLevelFromEnv()}))
+ 
+-	sup := supervisor.New(cfg.Cameras, func(cam config.Camera) (supervisor.Runner, error) {
++	factory := func(cam config.Camera) (supervisor.Runner, error) {
  		manager := session.NewManager(cam, client.StreamAPIFor(), sched, clock)
  		manager.SetSinkFactory(func(c config.Camera) (session.TrackSink, error) {
 -			return media.NewPublisher(c, cfg.Media.RTSPBaseURL)
 +			return media.WithSound(c, cfg.Media.RTSPBaseURL)
  		})
  		return manager, nil
- 	})
-@@ -133,8 +133,11 @@ func startEvents(ctx context.Context, cfg *config.Config, cfgPath string, clock
+-	})
+-	sup.Logger = logger
++	}
++	cameras := fleet{running: map[config.Camera]runningCamera{}, run: func(ctx context.Context, cam config.Camera) {
++		sup := supervisor.New([]config.Camera{cam}, factory)
++		sup.Logger = logger
++		_ = sup.Run(ctx) // It only fails without a camera.
++	}}
+ 
+ 	logger.Info("nest-bridge starting",
+ 		"cameras", len(cfg.Cameras), "rtsp", cfg.Media.RTSPBaseURL)
+@@ -83,19 +93,32 @@ func RunServe(ctx context.Context, cfgPath, tokenPath string) error {
+ 		}()
+ 	}
+ 
+-	err = sup.Run(ctx)
++	cameras.set(ctx, cfg.Cameras)
++	for ctx.Err() == nil {
++		select {
++		case <-ctx.Done():
++		case <-reload:
++			next, err := config.Load(cfgPath)
++			if err != nil {
++				return err
++			}
++			logger.Info("camera list changed", "cameras", len(next.Cameras))
++			eventsRT.follow(next.Cameras)
++			cameras.set(ctx, next.Cameras)
++		}
++	}
+ 
+-	// The supervisor only returns once every camera has stopped, which means ctx
+-	// is already cancelled; stopEvents covers the case where it is not.
++	cameras.wg.Wait()
+ 	eventsRT.stop()
+ 	wg.Wait()
+-	return err
++	return nil
+ }
+ 
+ // eventRuntime holds optional Pub/Sub → ONVIF motion forwarding and the viewer
+ // event bus (always non-nil so the viewer can subscribe when enabled later).
+ type eventRuntime struct {
+ 	stop    func()
++	follow  func([]config.Camera) // a changed list of cameras
+ 	bus     *viewer.EventBus
+ 	enabled bool
+ }
+@@ -103,7 +126,7 @@ type eventRuntime struct {
+ // startEvents brings up the Pub/Sub subscriber and optional ONVIF motion
+ // delivery, returning a handle that stops them.
+ func startEvents(ctx context.Context, cfg *config.Config, cfgPath string, clock scheduler.Clock, logger *slog.Logger, wg *sync.WaitGroup) eventRuntime {
+-	rt := eventRuntime{stop: func() {}, bus: viewer.NewEventBus()}
++	rt := eventRuntime{stop: func() {}, follow: func([]config.Camera) {}, bus: viewer.NewEventBus()}
+ 	log := logger.With("component", "events")
+ 
+ 	if !cfg.Events.Onvif {
+@@ -111,12 +134,7 @@ func startEvents(ctx context.Context, cfg *config.Config, cfgPath string, clock
+ 		return rt
+ 	}
+ 
+-	eventCameras := make([]config.Camera, 0, len(cfg.Cameras))
+-	for _, cam := range cfg.Cameras {
+-		if cam.EventsEnabled {
+-			eventCameras = append(eventCameras, cam)
+-		}
+-	}
++	eventCameras := events.Enabled(cfg.Cameras)
+ 	if len(eventCameras) == 0 {
+ 		log.Info("nest detections → ONVIF motion disabled", "reason", "no cameras have event forwarding enabled")
+ 		return rt
+@@ -133,8 +151,11 @@ func startEvents(ctx context.Context, cfg *config.Config, cfgPath string, clock
  
  	// The SDM user token cannot read Pub/Sub — sdm.service is the only scope the
  	// SDM API issues — so events authenticate as a separate service account.
@@ -23,33 +244,42 @@ index ef3d0a4..db12103 100644
  		log.Warn("nest detections → ONVIF motion disabled", "error", err)
  		return rt
  	}
-@@ -155,11 +158,25 @@ func startEvents(ctx context.Context, cfg *config.Config, cfgPath string, clock
+@@ -154,15 +175,30 @@ func startEvents(ctx context.Context, cfg *config.Config, cfgPath string, clock
+ 	tracker := events.NewTracker(eventCameras, emit, clock)
  	tracker.Logger = log
  
- 	devices := make([]string, 0, len(eventCameras))
-+	byDevice := make(map[string]config.Camera, len(eventCameras))
- 	for _, cam := range eventCameras {
- 		devices = append(devices, cam.DeviceID)
-+		byDevice[cam.DeviceID] = cam
- 	}
--	sub := events.NewSubscriber(cfg.Google.PubSubSubscription, devices, tokenSource, tracker.Handle)
+-	devices := make([]string, 0, len(eventCameras))
+-	for _, cam := range eventCameras {
+-		devices = append(devices, cam.DeviceID)
 +	// The motion level hides what was detected, so each camera also hears the
 +	// kind of every detection. Off the pull loop: a slow camera must not hold it.
 +	handle := func(e events.Event) {
 +		tracker.Handle(e)
-+		cam := byDevice[e.DeviceID]
++		cam, ok := tracker.Camera(e.DeviceID)
++		if !ok {
++			return
++		}
 +		go func() {
 +			if err := trigger.Report(eventsCtx, cam, e.Kind); err != nil {
 +				log.Debug("detection report failed", "camera", cam.Name, "error", err)
 +			}
 +		}()
-+	}
-+	sub := events.NewSubscriber(cfg.Google.PubSubSubscription, devices, tokenSource, handle)
+ 	}
+-	sub := events.NewSubscriber(cfg.Google.PubSubSubscription, devices, tokenSource, tracker.Handle)
++	sub := events.NewSubscriber(cfg.Google.PubSubSubscription, events.Devices(eventCameras), tokenSource, handle)
  	sub.Logger = log
 +	sub.Report = report
  
- 	log.Info("nest detections → ONVIF motion enabled", "devices", len(devices))
+-	log.Info("nest detections → ONVIF motion enabled", "devices", len(devices))
++	log.Info("nest detections → ONVIF motion enabled", "devices", len(eventCameras))
  	rt.enabled = true
++	rt.follow = func(cams []config.Camera) {
++		tracker.Follow(events.Enabled(cams))
++		sub.Follow(events.Devices(events.Enabled(cams)))
++	}
+ 
+ 	runners := []func(context.Context){dispatcher.Run, tracker.Run, sub.Run}
+ 	for _, run := range runners {
 diff --git a/internal/config/config.go b/internal/config/config.go
 index b910f76..0aba8ea 100644
 --- a/internal/config/config.go
@@ -118,10 +348,10 @@ index 0000000..0171501
 +}
 diff --git a/internal/events/nestunifi.go b/internal/events/nestunifi.go
 new file mode 100644
-index 0000000..ffdd8ca
+index 0000000..c52668f
 --- /dev/null
 +++ b/internal/events/nestunifi.go
-@@ -0,0 +1,64 @@
+@@ -0,0 +1,125 @@
 +package events
 +
 +// Additions for NestUnifi, which runs this bridge next to its own admin page.
@@ -186,17 +416,79 @@ index 0000000..ffdd8ca
 +	}
 +	return nil
 +}
++
++// Enabled gives the cameras whose detections are forwarded.
++func Enabled(cams []config.Camera) []config.Camera {
++	var enabled []config.Camera
++	for _, cam := range cams {
++		if cam.EventsEnabled {
++			enabled = append(enabled, cam)
++		}
++	}
++	return enabled
++}
++
++// Devices gives the device of each camera, as the subscription names them.
++func Devices(cams []config.Camera) []string {
++	devices := make([]string, 0, len(cams))
++	for _, cam := range cams {
++		devices = append(devices, cam.DeviceID)
++	}
++	return devices
++}
++
++// Follow changes the cameras a tracker follows. A camera that stays keeps its motion level, so that it still ends.
++func (t *Tracker) Follow(cams []config.Camera) {
++	state := NewTracker(cams, nil, nil).state
++	t.mu.Lock()
++	defer t.mu.Unlock()
++	for device, fresh := range state {
++		if known, ok := t.state[device]; ok && known.cam == fresh.cam {
++			state[device] = known
++		}
++	}
++	t.state = state
++}
++
++// Camera finds the camera a tracker follows for a device.
++func (t *Tracker) Camera(device string) (config.Camera, bool) {
++	t.mu.Lock()
++	defer t.mu.Unlock()
++	if known, ok := t.state[device]; ok {
++		return known.cam, true
++	}
++	return config.Camera{}, false
++}
++
++// Follow changes the devices a running subscriber passes on.
++func (s *Subscriber) Follow(devices []string) {
++	set := make(map[string]struct{}, len(devices))
++	for _, d := range devices {
++		set[d] = struct{}{}
++	}
++	s.devicesMu.Lock()
++	defer s.devicesMu.Unlock()
++	s.devices = set
++}
++
++func (s *Subscriber) follows(device string) bool {
++	s.devicesMu.Lock()
++	defer s.devicesMu.Unlock()
++	_, ok := s.devices[device]
++	return ok
++}
 diff --git a/internal/events/nestunifi_test.go b/internal/events/nestunifi_test.go
 new file mode 100644
-index 0000000..59436c2
+index 0000000..6f0ccf5
 --- /dev/null
 +++ b/internal/events/nestunifi_test.go
-@@ -0,0 +1,80 @@
+@@ -0,0 +1,108 @@
 +package events
 +
 +import (
 +	"context"
 +	"errors"
++	"fmt"
 +	"net/http"
 +	"net/http/httptest"
 +	"os"
@@ -209,6 +501,7 @@ index 0000000..59436c2
 +	"github.com/stretchr/testify/require"
 +
 +	"github.com/ceb3/nest-to-ONVIF/internal/config"
++	"github.com/ceb3/nest-to-ONVIF/internal/scheduler"
 +)
 +
 +func TestSubscriberReportsEachChangeOfOutcomeOnce(t *testing.T) {
@@ -272,11 +565,53 @@ index 0000000..59436c2
 +	require.NoError(t, tr.Report(context.Background(), cam, KindChime))
 +	assert.Equal(t, "POST /trigger/event?kind=chime", got)
 +}
++
++func TestMotionEndsAfterTheCameraListChanged(t *testing.T) {
++	stays := config.Camera{DeviceID: "1", Name: "Garden", Linger: time.Minute}
++	goes := config.Camera{DeviceID: "2", Name: "Door", Linger: time.Minute}
++	comes := config.Camera{DeviceID: "3", Name: "Shed", Linger: time.Minute}
++	var got []string
++	tr := NewTracker([]config.Camera{stays, goes}, func(e Edge) {
++		got = append(got, fmt.Sprint(e.Camera.Name, " ", e.On))
++	}, scheduler.NewRealClock())
++	tr.Handle(Event{DeviceID: "1", Kind: KindMotion})
++	tr.Handle(Event{DeviceID: "2", Kind: KindMotion})
++
++	tr.Follow([]config.Camera{stays, comes})
++	tr.Handle(Event{DeviceID: "2", Kind: KindMotion})
++	tr.Handle(Event{DeviceID: "3", Kind: KindMotion})
++	_, known := tr.Camera("2")
++	assert.False(t, known)
++	tr.Sweep(time.Now().Add(2 * time.Minute))
++	assert.ElementsMatch(t, []string{"Garden true", "Door true", "Shed true", "Garden false", "Shed false"}, got)
++}
++
++func TestSubscriberFollowsTheChangedList(t *testing.T) {
++	s := NewSubscriber("projects/p/subscriptions/s", []string{"1", "2"}, nil, func(Event) {})
++	s.Follow([]string{"2", "3"})
++	assert.Equal(t, []bool{false, true, true}, []bool{s.follows("1"), s.follows("2"), s.follows("3")})
++}
 diff --git a/internal/events/subscriber.go b/internal/events/subscriber.go
-index 0d22c56..e8bd5e8 100644
+index 0d22c56..ad00a6d 100644
 --- a/internal/events/subscriber.go
 +++ b/internal/events/subscriber.go
-@@ -165,6 +165,11 @@ type Subscriber struct {
+@@ -23,6 +23,7 @@ import (
+ 	"os"
+ 	"sort"
+ 	"strings"
++	"sync"
+ 	"time"
+ 
+ 	"golang.org/x/oauth2"
+@@ -152,6 +153,7 @@ func summarize(raw []byte) (device string, names []string) {
+ // server answering two documented endpoints.
+ type Subscriber struct {
+ 	subscription string
++	devicesMu    sync.Mutex
+ 	devices      map[string]struct{}
+ 	handler      Handler
+ 
+@@ -165,6 +167,11 @@ type Subscriber struct {
  	// outage does not turn into a hot retry loop.
  	ErrorDelay time.Duration
  
@@ -288,7 +623,7 @@ index 0d22c56..e8bd5e8 100644
  	Logger *slog.Logger
  }
  
-@@ -245,12 +250,14 @@ func (s *Subscriber) Run(ctx context.Context) {
+@@ -245,12 +252,14 @@ func (s *Subscriber) Run(ctx context.Context) {
  			if ctx.Err() != nil {
  				break
  			}
@@ -303,7 +638,7 @@ index 0d22c56..e8bd5e8 100644
  		if len(msgs) == 0 {
  			if sleepCtx(ctx, s.IdleDelay) != nil {
  				break
-@@ -274,6 +281,20 @@ func (s *Subscriber) Run(ctx context.Context) {
+@@ -274,10 +283,24 @@ func (s *Subscriber) Run(ctx context.Context) {
  	s.log().Info("device event subscriber stopped")
  }
  
@@ -324,6 +659,20 @@ index 0d22c56..e8bd5e8 100644
  func (s *Subscriber) dispatch(raw []byte) {
  	if s.log().Enabled(context.Background(), slog.LevelDebug) {
  		device, names := summarize(raw)
+-		_, configured := s.devices[device]
++		configured := s.follows(device)
+ 		s.log().Debug("pubsub message",
+ 			"device", shortDeviceID(device), "configured", configured, "events", names)
+ 	}
+@@ -287,7 +310,7 @@ func (s *Subscriber) dispatch(raw []byte) {
+ 		return
+ 	}
+ 	for _, e := range evts {
+-		if _, ok := s.devices[e.DeviceID]; !ok {
++		if !s.follows(e.DeviceID) {
+ 			// Expected: the subscription carries every device in the Device
+ 			// Access project, including the ones deliberately out of scope.
+ 			s.log().Debug("dropping event for unconfigured device", "kind", e.Kind)
 diff --git a/internal/media/nestunifi.go b/internal/media/nestunifi.go
 new file mode 100644
 index 0000000..c62bb29

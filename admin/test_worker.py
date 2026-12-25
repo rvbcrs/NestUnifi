@@ -1,4 +1,5 @@
 """Exercise configuration changes and crash recovery without a running container or Google."""
+import copy
 import io
 import json
 import os
@@ -410,6 +411,15 @@ class CameraChanges(unittest.TestCase):
                       links[:2] + [{"ifname": "eth1", "linkinfo": {"info_kind": "ipvlan"}}]):
             with self.assertRaisesRegex(SystemExit, "NESTUNIFI_LAN_INTERFACE"):
                 lan_interface(wrong)
+
+    def test_only_a_changed_camera_list_leaves_the_bridge_running(self):
+        google, door, garden = {"project_id": "p"}, {"name": "Door"}, {"name": "Garden"}
+        before = {"google": google, "cameras": [door, garden]}
+        self.assertTrue(runtime.only_cameras(before, {"google": google, "cameras": [dict(door, paused=True), garden]}))
+        self.assertTrue(runtime.only_cameras(before, {"google": google, "cameras": [door]}))
+        self.assertFalse(runtime.only_cameras(None, before))
+        self.assertFalse(runtime.only_cameras(before, copy.deepcopy(before)))  # A new Google link.
+        self.assertFalse(runtime.only_cameras(before, {"google": {"project_id": "q"}, "cameras": [door]}))
 
     def test_cameras_ask_for_their_last_address_again(self):
         with patch.object(runtime, "ADDRESSES", Path("addresses.json")):

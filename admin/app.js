@@ -487,7 +487,7 @@ function removeCamera(cam) {
   el("fields").append(make("strong", cam.name));
   if (cam.parts) el("fields").append(make("p", "NestUnifi stopt dit samengestelde beeld en geeft zijn netwerkadres vrij. Verwijder het ook in UniFi Protect. De camera’s zelf blijven werken."));
   else el("fields").append(
-    make("p", "NestUnifi stopt deze virtuele camera en geeft haar netwerkadres vrij. Verwijder het apparaat ook in UniFi Protect. De gedeelde videobridge herstart kort, dus de andere camera’s haperen even."),
+    make("p", "NestUnifi stopt deze virtuele camera en geeft haar netwerkadres vrij. Verwijder het apparaat ook in UniFi Protect."),
     make("p", "Later opnieuw toevoegen kan via Apparaat toevoegen; het apparaat krijgt dan dezelfde netwerkidentiteit. Wil je het niet meer met NestUnifi delen, zet het dan uit bij de Google-koppeling in stap 4."));
   el("submit").classList.add("danger");
   onSubmit("Verwijderen", () => api("remove", {id: cam.id}));
@@ -539,7 +539,7 @@ async function find() {
     const field = inputName(available[0].name);
     const password = passwordFields();
     select.onchange = () => { field.value = available[select.selectedIndex].name; };
-    el("fields").append(make("p", "Toevoegen herstart de gedeelde videobridge kort. Daarna kun je het apparaat in Protect adopteren."));
+    el("fields").append(make("p", "Na het toevoegen kun je het apparaat in Protect adopteren."));
     onSubmit("Toevoegen", () => api("add", {id: select.value, name: field.value, password: password.value}));
   } catch (e) { if (epoch === modalEpoch) message("modalMessage", e.message, true); }
 }
