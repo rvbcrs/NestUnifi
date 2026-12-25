@@ -24,9 +24,11 @@ from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import quote, urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # python -I leaves the script directory out
+import camera_events
 import cast
 import google_api
 import mixer
+from camera_events import motion
 from mixer import describe
 
 PRIVATE = Path("private")
@@ -53,7 +55,7 @@ MAX_REQUEST = 256 * 1024  # A backup is the largest request.
 FAMILIES = {"CAMERA": "Nest Cam", "DOORBELL": "Nest Doorbell", "DISPLAY": "Nest Hub"}
 # What a restored configuration keeps of the backup.
 GOOGLE_KEYS = {"client_id", "client_secret", "project_id", "redirect_uri", "pubsub_subscription", "service_account_key"}
-DEVICE_KEYS = {"name", "display_name", "kind", "uuid", "mac", "serial", "ports", "info", "auth", "streams", "paused", "mix"}
+DEVICE_KEYS = {"name", "display_name", "kind", "uuid", "mac", "serial", "ports", "info", "auth", "streams", "paused", "mix", "doorbell"}
 # Each file in a backup, with the user the services read it as.
 BACKUP = {"bridge/config.yaml": (BRIDGE, 10001), "bridge/tokens.json": (TOKENS, 10001),
           "bridge/" + KEY_FILE: (BRIDGE.parent / KEY_FILE, 10001), "media/mediamtx.yml": (MEDIA, 10002),
@@ -62,9 +64,10 @@ BACKUP = {"bridge/config.yaml": (BRIDGE, 10001), "bridge/tokens.json": (TOKENS, 
 # The detections a webhook can hear about, with the message for each.
 KINDS = {"chime": "Er wordt aangebeld bij %s.", "person": "Persoon gezien bij %s.", "motion": "Beweging bij %s."}
 HOLD = 300  # A problem is reported once it has lasted this many seconds.
-# The bridge publishes every camera's sound on a path of its own, beside the video. A recorder reads the camera's
-# path and never meets the sound: UniFi Protect does not accept Opus.
-SOUND = "~^cam-[a-z0-9-]+-audio$"
+# The bridge publishes every camera twice: its picture alone, and with its sound in Opus, which UniFi Protect does not
+# accept. A recorder reads the camera's own path, which the mixer fills with the picture and AAC while someone reads it.
+# It keeps the address it found when it adopted the camera, so that path is the one that must have the sound.
+VIDEO, SOUND = "~^cam-[a-z0-9-]+-video$", "~^cam-[a-z0-9-]+-audio$"
 MIX = "mix"  # The path of a mix that is being tried out.
 MIXES = "~^cam-mix-[0-9a-f]{16}$"  # The paths of the mixes that are cameras of their own.
 MIXER = mixer.USER  # The media server user that reads the cameras and publishes a mix.
@@ -161,20 +164,24 @@ def password_input(value):
     return value
 
 
+def picture_path(cam):
+    """Where the picture is without asking for the sound, which would start the mixer. A mix has only its own path."""
+    return stream_path(cam) + ("" if "mix" in cam else mixer.VIDEO)
+
+
 def set_reader(cam, media, password, adding=False):
-    path = stream_path(cam)
     username = cam["auth"]["username"]
     users = media["authInternalUsers"]
-    read_rule = {"action": "read", "path": path}
+    rules = [{"action": "read", "path": path} for path in dict.fromkeys((stream_path(cam), picture_path(cam)))]
     if not adding:
-        owners = [u for u in users if read_rule in u["permissions"]]
+        owners = [u for u in users if rules[0] in u["permissions"]]
         if len(owners) != 1 or owners[0].get("user") != username:
             raise Problem("De toegangsrechten van dit streampad zijn niet eenduidig.")
         old = owners[0]
-        old["permissions"].remove(read_rule)
+        old["permissions"] = [rule for rule in old["permissions"] if rule not in rules]
         if not old["permissions"]:
             users.remove(old)
-    users.append({"user": username, "pass": password, "permissions": [read_rule]})
+    users.append({"user": username, "pass": password, "permissions": rules})
     cam["auth"] = dict(cam["auth"], password=password)
     st = cam["streams"][0]
     uri = urlsplit(st["rtsp"])
@@ -182,7 +189,7 @@ def set_reader(cam, media, password, adding=False):
 
 
 def reader_status(cam, password, timeout=6):
-    return describe(stream_path(cam), cam["auth"]["username"], password, timeout)
+    return describe(picture_path(cam), cam["auth"]["username"], password, timeout)
 
 
 def confirm_reader(cam, former_password):
@@ -203,37 +210,12 @@ def source_live(cam):
     return {200: True, 404: False}.get(code)
 
 
-def camera_call(address, method="GET", path="/trigger/motion"):
-    """Ask a camera's private listener. Gives the status and the body, or None when it does not answer."""
-    conn = http.client.HTTPConnection(address, 80, timeout=0.5)
-    try:
-        conn.request(method, path)
-        response = conn.getresponse()
-        return response.status, response.read(2048)
-    except (OSError, http.client.HTTPException):
-        return None, b""
-    finally:
-        conn.close()
-
-
 def motion_addresses(bridge):
     """The private address of each camera that hears events, by MAC. The supervisor hands out the same ones."""
     if not bridge.get("events", {}).get("onvif"):
         return {}
     return {c["onvif"]["mac"].lower(): c["onvif"]["ip"] for c in bridge["cameras"]
             if c.get("event") is not None and c["onvif"].get("mac")}
-
-
-def motion(address):
-    """What the camera itself knows: its motion, the latest detection of each kind and who listens. None without events."""
-    if not address:
-        return None
-    status, raw = camera_call(address)
-    try:
-        answer = json.loads(raw) if status == 200 else None
-    except ValueError:
-        return None
-    return answer if isinstance(answer, dict) else None
 
 
 def motion_test(req):
@@ -246,7 +228,7 @@ def motion_test(req):
     if not before.get("listeners"):
         raise Problem("Geen recorder luistert naar bewegingsmeldingen van " + display(cam) +
                       ". Adopteer de camera in UniFi Protect en probeer het daarna opnieuw.")
-    status, _ = camera_call(address, "POST", "/trigger/motion?state=test")
+    status, _ = camera_events.camera_call(address, "POST", "/trigger/motion?state=test")
     if status == 409:
         raise Problem("Bij " + display(cam) + " is op dit moment al beweging. Kijk in Protect of die in de tijdlijn staat.")
     if status != 200:
@@ -331,6 +313,7 @@ def newer_version():
 
 def status():
     onvif = read(ONVIF)
+    names = {cam["uuid"]: display(cam) for cam in onvif["devices"]}
     state = read(STATE)
     bridge = read(BRIDGE)
     motion_ips, video = motion_addresses(bridge), sessions(state)
@@ -347,7 +330,8 @@ def status():
         return {"id": cam["uuid"], "name": display(cam), "ip": addr, "online": healthy, "paused": paused,
                 "username": cam["auth"]["username"], "kind": cam.get("kind", kind_from_name(cam["name"])),
                 "model": cam["info"]["model"], "live": live,
-                "parts": [display(c) for c in onvif["devices"] if c["uuid"] in cam["mix"]] if "mix" in cam else None,
+                "parts": [names[part] for part in cam["mix"] if part in names] if "mix" in cam else None,
+                "doorbell": cam.get("doorbell"),
                 "since": seen.get("since") if live else None, "drops": seen.get("drops", 0),
                 "width": profile["width"], "height": profile["height"], "motion": motion(private),
                 # The web process fetches the still from the camera's private listener, which it finds by this number.
@@ -400,10 +384,27 @@ def free_number(onvif, bridge):
     return index
 
 
-def mix_route(target, sources):
-    """How the media server makes a mix: it runs the mixer while someone watches. The paths hold no space."""
-    return {"runOnDemand": " ".join(["python3", "-IB", "/app/mixer.py", target] + sources),
+def on_demand(*args):
+    return {"runOnDemand": " ".join(["python3", "-IB", "/app/mixer.py", *args]),
             "runOnDemandStartTimeout": "40s", "runOnDemandCloseAfter": "10s"}
+
+
+JOINED = on_demand("$MTX_PATH", "$MTX_PATH")  # The same for every camera. The media server fills in its name, which holds no space.
+
+
+def mix_route(target, cams, doorbell, bridge):
+    """Build the on-demand command exclusively from validated camera paths and a private listener."""
+    args = [target, *[stream_path(cam) for cam in cams]]
+    if doorbell is not None:
+        index = next((i for i, cam in enumerate(cams) if cam["uuid"] == doorbell
+                      and cam.get("kind", kind_from_name(cam["name"])) == "DOORBELL"), None)
+        if index is None:
+            raise Problem("Kies een deurbel die deel uitmaakt van dit beeld.")
+        address = motion_addresses(bridge).get(cams[index]["mac"].lower(), "")
+        if not re.fullmatch(r"127\.0\.0\.[0-9]{1,3}", address) or not 1 <= int(address.rsplit(".", 1)[1]) <= 254:
+            raise Problem("Rond de installatie van Google-meldingen af om bij aanbellen te kunnen schakelen.")
+        args += ["--doorbell", str(index), address]
+    return on_demand(*args)
 
 
 def mix_parts(onvif, ids):
@@ -424,7 +425,17 @@ def start_mix(path, media):
         return False
 
 
-def add_mix(bridge, onvif, media, cams, label, password):
+def set_mix_layout(cam, cams, media, bridge, doorbell):
+    path = stream_path(cam)
+    media["paths"][path] = mix_route(path, cams, doorbell, bridge)
+    cam.pop("doorbell", None)
+    if doorbell is not None:
+        cam["doorbell"] = doorbell
+    width, height = mixer.size(len(cams), doorbell is not None)
+    cam["streams"][0].update(width=width, height=height)
+
+
+def add_mix(bridge, onvif, media, cams, label, password, doorbell):
     """A mix as a camera of its own: an identity on the network like any other, and a path the mixer fills while
     a recorder reads it. Google knows nothing of it, so the bridge has no entry for it and it reports no motion."""
     uid = uuid.uuid4()
@@ -434,15 +445,14 @@ def add_mix(bridge, onvif, media, cams, label, password):
     if any(c["mac"].lower() == mac for c in onvif["devices"]) or path in media["paths"]:
         raise Problem("Deze netwerkidentiteit is al in gebruik.")
     index = free_number(onvif, bridge)
-    width, height = mixer.size(len(cams))
     cam = {"name": internal, "display_name": label, "kind": "MIX", "uuid": str(uid), "mac": mac,
            "serial": mac.replace(":", ""), "ports": {"soap": 18080+index, "rtsp": 18553+index},
            "info": {"firmware": "NestUnifi", "manufacturer": "NestUnifi", "model": "Camera Mix"},
            "auth": {"username": cams[0]["auth"]["username"]}, "mix": [c["uuid"] for c in cams],
-           "streams": [{"name": "main", "rtsp": "rtsp://mediamtx:8554/"+path, "width": width, "height": height,
+           "streams": [{"name": "main", "rtsp": "rtsp://mediamtx:8554/"+path,
                         "framerate": mixer.RATE, "bitrate": 1500}]}
     onvif["devices"].append(cam)
-    media["paths"][path] = mix_route(path, [stream_path(c) for c in cams])
+    set_mix_layout(cam, cams, media, bridge, doorbell)
     set_reader(cam, media, password, adding=True)
     return cam
 
@@ -468,13 +478,12 @@ def add_configs(bridge, onvif, media, dev, label, password):
             raise Problem("De oorspronkelijke videoconfiguratie kon niet worden herkend.")
         info, auth = source["info"], source["auth"]
         profile = dict(source["streams"][0], rtsp=template._replace(path="/"+path).geturl())
-        route = copy.deepcopy(paths[old_path])
     else:
         # The first camera has no sibling to copy. It publishes as the media user in the bridge's own URL.
         info, auth = {"firmware": "NestUnifi"}, {"username": "nestunifi"}
         profile = {"name": "main", "rtsp": "rtsp://mediamtx:8554/"+path, "width": 1920, "height": 1080,
                    "framerate": 30, "bitrate": 2000}
-        route, old_path = {}, None
+        old_path = None
     index = free_number(onvif, bridge)
     entry = {"device_id": device_id, "name": internal, "audio": False,
              "onvif": {"ip": "127.0.0."+str(index), "mac": mac}}
@@ -485,7 +494,7 @@ def add_configs(bridge, onvif, media, dev, label, password):
            "serial": mac.replace(":", ""), "ports": {"soap": 18080+index, "rtsp": 18553+index},
            "info": product_info(info, dev["type"]), "auth": dict(auth), "streams": [profile]}
     onvif["devices"].append(cam)
-    paths[path] = route
+    paths[path] = dict(JOINED)
     publisher = None if old_path else urlsplit(bridge["media"]["rtsp_base_url"]).username
     copied_publish = False
     for user in media["authInternalUsers"]:
@@ -518,7 +527,7 @@ def remove_configs(bridge, onvif, media, cam):
     media["paths"].pop(path, None)
     for user in list(media["authInternalUsers"]):
         reader = {"action": "read", "path": path} in user["permissions"]
-        user["permissions"] = [rule for rule in user["permissions"] if rule.get("path") != path]
+        user["permissions"] = [rule for rule in user["permissions"] if rule.get("path") not in (path, picture_path(cam))]
         if reader and not user["permissions"]:
             media["authInternalUsers"].remove(user)
 
@@ -546,7 +555,7 @@ def recover():
         else:
             replace(Path(path), data)
     # A restored camera may have been offline before; waiting for it would keep every request failing.
-    cam = None if job["action"] in ("add", "mixadd", "remove", "restore", "pause") else camera(read(ONVIF), job["camera"]["uuid"])
+    cam = None if job["action"] in ("add", "mixadd", "mixdoorbell", "remove", "restore", "pause") else camera(read(ONVIF), job["camera"]["uuid"])
     ready(cam)
     if job["action"] == "password":
         confirm_reader(cam, job["camera"]["auth"]["password"])
@@ -617,7 +626,18 @@ def change(action, req, live=None):
         media = read(MEDIA)
         before[str(MEDIA)] = copy.deepcopy(media)
         cam = add_mix(read(BRIDGE), onvif, media, mix_parts(onvif, req.get("ids")), label,
-                      password_input(req.get("password")))
+                      password_input(req.get("password")), req.get("doorbell"))
+    elif action == "mixdoorbell":
+        cam = camera(onvif, req.get("id"))
+        cams = mix_parts(onvif, cam.get("mix"))
+        label = display(cam)
+        if "doorbell" not in req:
+            raise Problem("Kies wat je bij aanbellen wilt zien.")
+        if cam.get("doorbell") == req["doorbell"]:
+            return {"name": label}
+        media = read(MEDIA)
+        before[str(MEDIA)] = copy.deepcopy(media)
+        set_mix_layout(cam, cams, media, read(BRIDGE), req["doorbell"])
     else:
         bridge, media = read(BRIDGE), read(MEDIA)
         config_ids = {key(c["device_id"]) for c in bridge["cameras"]}
@@ -638,7 +658,7 @@ def change(action, req, live=None):
         if media is not None:
             replace(MEDIA, media)
         replace(ONVIF, onvif)
-        ready(None if action in ("remove", "pause") else cam)
+        ready(None if action in ("remove", "pause") or (action == "mixdoorbell" and cam.get("paused")) else cam)
         if action == "password":
             confirm_reader(cam, former)
         if action == "add":
@@ -659,7 +679,7 @@ def change(action, req, live=None):
 
 def test_stream(req):
     cam = camera(read(ONVIF), req.get("id"))
-    uri = cam["streams"][0]["rtsp"]
+    uri = cam["streams"][0]["rtsp"] + ("" if "mix" in cam else mixer.VIDEO)
     if any(ch in uri for ch in "'\r\n"):
         raise Problem("Ongeldige streambron.")
     playlist = ("ffconcat version 1.0\nfile '"+uri+"'\noption rtsp_transport tcp\n").encode()
@@ -701,19 +721,24 @@ def fit_profiles(done):
 
 
 def prepare(media, bridge):
-    """Give the media server what a camera mix needs: the sound paths, the bridge's right to publish on them and
-    a user for the mixer. Tells whether anything was missing."""
+    """Give the media server what sound and a camera mix need: the paths, the bridge's right to publish the sound, a
+    user for the mixer and every camera login's right to read the path with sound. Tells whether anything was missing."""
     before = copy.deepcopy(media)
-    media["paths"].setdefault(SOUND, {})
+    for path in (VIDEO, SOUND):
+        media["paths"].setdefault(path, {})
+    cameras = [path for path in media["paths"] if re.fullmatch(r"cam-[a-z0-9-]+", path) and not re.fullmatch(MIXES[1:], path)]
+    media["paths"].update((path, dict(JOINED)) for path in cameras)
     publisher = urlsplit(bridge["media"]["rtsp_base_url"]).username
-    rule = {"action": "publish", "path": SOUND}
     users = media["authInternalUsers"]
     for user in users:
         publishes = any(r["action"] == "publish" and r["path"].startswith("cam-") for r in user["permissions"])
-        if (publishes or user.get("user") == publisher) and rule not in user["permissions"]:
-            user["permissions"].append(rule)
+        rules = [{"action": "publish", "path": path} for path in (VIDEO, SOUND)
+                 if publishes or user.get("user") == publisher]
+        rules += [{"action": "read", "path": r["path"] + mixer.VIDEO} for r in user["permissions"]
+                  if r["action"] == "read" and r["path"] in cameras]
+        user["permissions"] += [rule for rule in rules if rule not in user["permissions"]]
     rights = [{"action": "read", "path": "~^cam-[a-z0-9-]+$"}, {"action": "read", "path": MIX},
-              {"action": "publish", "path": MIX}, {"action": "publish", "path": MIXES}]
+              {"action": "publish", "path": MIX}, {"action": "publish", "path": "~^cam-[a-z0-9-]+$"}]
     found = next((user for user in users if user.get("user") == MIXER), None)
     if found is None:
         users.append({"user": MIXER, "pass": secrets.token_hex(24), "permissions": rights})
@@ -731,7 +756,7 @@ def mix(req):
             raise Problem("De bridge ontvangt geen video van " + display(cam) + ".")
     password = next(user["pass"] for user in media["authInternalUsers"] if user.get("user") == MIXER)
     heard = [cam for cam in cams if describe(stream_path(cam) + mixer.SOUND, MIXER, password) == 200]
-    route = mix_route(MIX, [stream_path(cam) for cam in cams])
+    route = mix_route(MIX, cams, req.get("doorbell"), read(BRIDGE))
     if media["paths"].get(MIX) != route:
         media["paths"][MIX] = route
         replace(MEDIA, media)
@@ -750,7 +775,7 @@ def view(req):
     elif source_live(cam) is False:
         raise Problem("De bridge ontvangt geen video van " + display(cam) +
                       ". Controleer het livebeeld in Google Home en probeer het opnieuw.")
-    return {"url": "/live/" + stream_path(cam) + "/index.m3u8"}
+    return {"url": "/live/" + picture_path(cam) + "/index.m3u8"}
 
 
 def casting(action, req):
@@ -1149,17 +1174,19 @@ def restored(files):
                        and re.fullmatch(r"127\.0\.0\.\d{1,3}", c["onvif"]["ip"]) for c in cameras)
             or not all(text(u["user"], u["pass"], *u.get("ips", [])) and all(r["action"] in ("read", "publish") and text(r["path"])
                                                          for r in u["permissions"]) for u in users)
-            or not all(path in (SOUND, MIX) or re.fullmatch(r"cam-[a-z0-9-]+", path) for path in paths)
+            or not all(path in (VIDEO, SOUND, MIX) or re.fullmatch(r"cam-[a-z0-9-]+", path) for path in paths)
             # The mixer's password becomes part of a command line.
             or not all(re.fullmatch(r"[0-9a-f]{48}", u["pass"]) for u in users if u["user"] == MIXER)
             or not all(c.get("paused", True) is True for c in devices)
+            or any("doorbell" in c for c in plain.values())
             or {stream_path(c) for c in plain.values()} != published or not published <= paths.keys()
             or not all(re.fullmatch(MIXES[1:], stream_path(c)) and stream_path(c) in paths and isinstance(c["mix"], list)
                        and 2 <= len(c["mix"]) <= 4 and all(text(part) and part in plain for part in c["mix"])
                        for c in mixes)):
         raise TypeError
     for cam in mixes:
-        paths[stream_path(cam)] = mix_route(stream_path(cam), [stream_path(plain[part]) for part in cam["mix"]])
+        cams = mix_parts(onvif, cam["mix"])
+        paths[stream_path(cam)] = mix_route(stream_path(cam), cams, cam.get("doorbell"), bridge)
     bridge = dict(read(BRIDGE), google=google, media={"rtsp_base_url": base.geturl()}, cameras=cameras,
                   events={"onvif": bool(bridge.get("events", {}).get("onvif"))})
     media = dict(read(MEDIA), authInternalUsers=users, paths=paths)
@@ -1213,7 +1240,7 @@ def dispatch(req):
         return view(req)
     if action in ("castlist", "cast", "caststop"):
         return casting(action, req)
-    if action in ("add", "mixadd", "rename", "profile", "password", "remove", "pause"):
+    if action in ("add", "mixadd", "mixdoorbell", "rename", "profile", "password", "remove", "pause"):
         return change(action, req)
     if action == "diagnose":
         return diagnose()

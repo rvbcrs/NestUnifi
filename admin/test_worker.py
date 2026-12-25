@@ -57,11 +57,15 @@ class CameraChanges(unittest.TestCase):
         media = json.loads(json.dumps(self.media))
         self.assertTrue(worker.prepare(media, self.bridge))
         reader, publisher, mixer = media["authInternalUsers"]
-        self.assertEqual(reader, self.media["authInternalUsers"][0])
+        # A recorder keeps its login and may now read the path that has the sound too.
+        self.assertEqual(reader, dict(self.media["authInternalUsers"][0], permissions=[
+            {"action": "read", "path": "cam-keuken-camera"}, {"action": "read", "path": "cam-keuken-camera-video"}]))
         self.assertEqual(publisher["permissions"], [{"action": "publish", "path": "cam-keuken-camera"},
+                                                    {"action": "publish", "path": worker.VIDEO},
                                                     {"action": "publish", "path": worker.SOUND}])
         self.assertEqual((mixer["user"], len(mixer["pass"])), (worker.MIXER, 48))
-        self.assertEqual(set(media["paths"]), {"cam-keuken-camera", worker.SOUND})
+        self.assertEqual(set(media["paths"]), {"cam-keuken-camera", worker.VIDEO, worker.SOUND})
+        self.assertEqual(media["paths"]["cam-keuken-camera"]["runOnDemand"], "python3 -IB /app/mixer.py $MTX_PATH $MTX_PATH")
         self.assertFalse(worker.prepare(media, self.bridge))
 
     def two_cameras(self):
@@ -78,7 +82,7 @@ class CameraChanges(unittest.TestCase):
 
     def test_mix_is_tried_out_with_the_sound_of_the_cameras_that_have_it(self):
         self.two_cameras()
-        publishing = {"cam-keuken-camera", "cam-keuken-camera-audio", "cam-tuin", "mix"}
+        publishing = {"cam-keuken-camera-video", "cam-keuken-camera-audio", "cam-tuin-video", "mix"}
         asked = []
         def describe(path, username, password, timeout=6):
             asked.append((path, username))
@@ -100,7 +104,7 @@ class CameraChanges(unittest.TestCase):
             publishing.remove("mix")
             with self.assertRaisesRegex(worker.Problem, "niet gestart"):
                 worker.mix({"ids": ["fixed-id", "garden-id"]})
-            publishing.remove("cam-tuin")
+            publishing.remove("cam-tuin-video")
             with self.assertRaisesRegex(worker.Problem, "geen video van Tuin"):
                 worker.mix({"ids": ["fixed-id", "garden-id"]})
 
@@ -108,16 +112,92 @@ class CameraChanges(unittest.TestCase):
         source = "rtsp://u:p@127.0.0.1:8554/"
         command = mixer.command("out", ["a", None, "c"], ["a-audio", "c-audio"], source)
         self.assertEqual([command[i + 1] for i, arg in enumerate(command) if arg == "-i"],
-                         [source + path for path in ("a", "c", "a-audio", "c-audio")])
+                         [source + path for path in ("a-audio", "c-audio")])
         graph = command[command.index("-filter_complex") + 1].split(";")
         self.assertTrue(graph[0].startswith("[0:v]fps=15,scale=640:360:") and graph[0].endswith("[v0]"))
         self.assertEqual(graph[1], "color=black:size=640x360:rate=15[v1]")
         self.assertTrue(graph[2].startswith("[1:v]") and graph[2].endswith("[v2]"))
         self.assertEqual(graph[3:], ["[v0][v1][v2]xstack=inputs=3:layout=0_0|640_0|0_360:fill=black:shortest=1[v]",
-                                     "[2:a][3:a]amix=inputs=2:duration=shortest:normalize=0[a]"])
+                                     "[0:a][1:a]amix=inputs=2:duration=shortest:normalize=0[a]"])
+        only_last = mixer.command("out", ["a", None, "c"], ["c-audio"], source)
+        self.assertEqual([only_last[i + 1] for i, arg in enumerate(only_last) if arg == "-i"], [source + "a-video", source + "c-audio"])
+        self.assertIn("[1:a]amix=inputs=1:", only_last[only_last.index("-filter_complex") + 1])
         self.assertEqual(command[-1], source + "out")
-        self.assertNotIn("-c:a", mixer.command("out", ["a", "b"], [], source))
+        # The camera server announces a microphone, so without any sound there is silence.
+        silent = mixer.command("out", ["a", "b"], [], source)
+        self.assertEqual(silent[silent.index("-c:a") - 1], "2:a")
+        self.assertIn("anullsrc=r=48000:cl=stereo", silent)
         self.assertEqual((mixer.size(2), mixer.size(3), mixer.size(4)), ((1280, 360), (1280, 720), (1280, 720)))
+
+    def test_one_camera_keeps_its_picture_and_gets_its_sound_beside_it(self):
+        source = "rtsp://u:p@127.0.0.1:8554/"
+        # The path of the sound has the picture too, so both come from one source with one clock.
+        for sound, inputs in ((True, [source + "a-audio"]), (False, [source + "a-video", "anullsrc=r=48000:cl=stereo"])):
+            command = mixer.join("a", sound, source)
+            self.assertEqual([command[i + 1] for i, arg in enumerate(command) if arg == "-i"], inputs)
+            self.assertEqual((command[command.index("-c:v") + 1], command[command.index("-c:a") + 1]), ("copy", "aac"))
+            self.assertEqual(command[-1], source + "a")
+
+    def test_doorbell_layout_for_preview_and_an_existing_mix(self):
+        self.two_cameras()
+        ids = ["garden-id", "fixed-id"]
+        bell = self.onvif["devices"][0]
+        bell["kind"] = "DOORBELL"
+        worker.replace(worker.ONVIF, self.onvif)
+        self.bridge.update(events={"onvif": True})
+        self.bridge["cameras"][0].update(event={}, onvif={"ip": "127.0.0.1", "mac": bell["mac"]})
+        worker.replace(worker.BRIDGE, self.bridge)
+        with patch.object(worker, "describe", return_value=200), patch.object(time, "sleep"):
+            worker.mix({"ids": ids, "doorbell": ids[1]})
+        route = worker.read(worker.MEDIA)["paths"]["mix"]["runOnDemand"]
+        self.assertTrue(route.endswith("cam-tuin cam-keuken-camera --doorbell 1 127.0.0.1"))
+        worker.change("mixadd", {"ids": ids, "name": "Rondom huis", "password": "mix-camera-1"})
+        cam = worker.read(worker.ONVIF)["devices"][-1]
+        path = worker.stream_path(cam)
+        req = {"id": cam["uuid"], "doorbell": ids[1]}
+        worker.dispatch(dict(req, action="mixdoorbell"))
+        active = worker.read(worker.ONVIF)["devices"][-1]
+        self.assertEqual(active["doorbell"], ids[1])
+        self.assertEqual(active["streams"][0]["height"], 720)
+        self.assertEqual(active["auth"], cam["auth"])
+        self.assertTrue(worker.read(worker.MEDIA)["paths"][path]["runOnDemand"].endswith("--doorbell 1 127.0.0.1"))
+        self.assertNotIn("doorbell", device_config(active)["devices"][0])
+        for wrong in (ids[0], "unknown", ["not an id"]):
+            with self.assertRaisesRegex(worker.Problem, "Kies een deurbel"):
+                worker.change("mixdoorbell", dict(req, doorbell=wrong))
+        self.assertEqual(worker.read(worker.ONVIF)["devices"][-1], active)
+        worker.change("mixdoorbell", dict(req, doorbell=None))
+        self.assertEqual(worker.read(worker.ONVIF)["devices"][-1], cam)
+        self.bridge["events"]["onvif"] = False
+        worker.replace(worker.BRIDGE, self.bridge)
+        with self.assertRaisesRegex(worker.Problem, "Google-meldingen"):
+            worker.change("mixdoorbell", req)
+
+    def test_doorbell_deadline_uses_the_time_of_the_chime_only(self):
+        for detected, deadline in [({"person": "1970-01-01T00:01:00Z"}, 0), ({"chime": "invalid"}, 0),
+                                   ({"chime": "1970-01-01T00:01:00.125000000Z"}, 80.125)]:
+            with patch.object(mixer, "motion", return_value={"detected": detected}):
+                self.assertEqual(mixer.chime_end("127.0.0.2"), deadline)
+        args = mixer.command("out", ["a", None], [], "rtsp://fixture/", doorbell=1)
+        self.assertIn("-nostdin", args)
+        graph = args[args.index("-filter_complex") + 1]
+        self.assertNotIn("streamselect", graph)
+        self.assertIn("pad=1280:720", graph)
+
+    def test_ringing_twice_extends_one_closeup_in_the_same_stream(self):
+        self.two_cameras()
+        times = [100, 101, 105, 121, 124.9, 125]
+        with patch.object(mixer, "MEDIA", worker.MEDIA), patch.object(mixer, "describe", return_value=200), \
+                patch.object(mixer.signal, "signal"), patch.object(mixer.subprocess, "Popen") as start, \
+                patch.object(mixer.time, "time", side_effect=times), \
+                patch.object(mixer, "chime_end", side_effect=[80, 121, 125, 0, 125, 125]):
+            # An old ring, two new rings, a listener outage, and expiry of the second ring.
+            process = start.return_value
+            process.wait.side_effect = [subprocess.TimeoutExpired("ffmpeg", 0.5)] * len(times) + [0]
+            process.stdin = io.BytesIO()
+            self.assertEqual(mixer.main("mix", ["garden", "bell"], 1, "127.0.0.2"), 0)
+            start.assert_called_once()
+            self.assertEqual(process.stdin.getvalue(), b"cstreamselect@view -1 map 1\ncstreamselect@view -1 map 0\n")
 
     def test_mixer_starts_with_what_there_is_and_starts_over_when_a_camera_is_back(self):
         class Mix:
@@ -131,10 +211,10 @@ class CameraChanges(unittest.TestCase):
                 return 0
             def terminate(self):
                 self.ended = True
-        started, publishing = [], {"a", "a-audio"}
+        started, publishing = [], {"a-video", "a-audio"}
         def describe(path, username, password, timeout=6):
-            if started and started[-1] and path == "b":
-                publishing.add("b")  # The second camera comes back while the mix runs.
+            if started and started[-1] and path == "b-video":
+                publishing.add("b-video")  # The second camera comes back while the mix runs.
             return 200 if path in publishing else 404
         config = Path("mediamtx.yml")
         config.write_text(json.dumps({"authInternalUsers": [{"user": mixer.USER, "pass": "s3cret"}]}))
@@ -143,7 +223,7 @@ class CameraChanges(unittest.TestCase):
             self.assertEqual(mixer.main("out", ["a", "b"]), 0)
             self.assertEqual(len(started), 1)
             inputs = [started[0][i + 1] for i, arg in enumerate(started[0]) if arg == "-i"]
-            self.assertEqual(inputs, ["rtsp://%s:s3cret@127.0.0.1:8554/%s" % (mixer.USER, path) for path in ("a", "a-audio")])
+            self.assertEqual(inputs, ["rtsp://%s:s3cret@127.0.0.1:8554/%s" % (mixer.USER, path) for path in ("a-audio",)])
             self.assertIn("color=black", started[0][started[0].index("-filter_complex") + 1])
             # Without a single picture there is nothing to mix.
             publishing.clear()
@@ -163,12 +243,18 @@ class CameraChanges(unittest.TestCase):
         self.assertEqual(cam["streams"][0], {"name": "main", "rtsp": "rtsp://test:mix-camera-1@mediamtx:8554/" + path,
                                              "width": 1280, "height": 360, "framerate": 15, "bitrate": 1500})
         self.assertNotIn("mix", device_config(cam)["devices"][0])
+        # A recorder reads every camera on its own path. Only the stills of a camera come from its picture alone.
+        for shown, own, stills in ((cam, "/" + path, "/" + path),
+                                   (self.onvif["devices"][0], "/cam-keuken-camera", "/cam-keuken-camera-video")):
+            stream = device_config(shown)["devices"][0]["streams"][0]
+            self.assertEqual((stream["sound"], stream["rtsp"].split("8554")[1]), (own, stills))
+        self.assertNotIn("sound", cam["streams"][0])
         media = worker.read(worker.MEDIA)
         self.assertEqual(media["paths"][path]["runOnDemand"], "python3 -IB /app/mixer.py %s cam-keuken-camera cam-tuin" % path)
         self.assertIn({"user": "test", "pass": "mix-camera-1", "permissions": [{"action": "read", "path": path}]}, media["authInternalUsers"])
         # A new bridge file would restart every camera. A mix is nothing to the bridge.
         self.assertEqual(worker.BRIDGE.stat().st_mtime_ns, bridge_written)
-        publishing = {"cam-keuken-camera"}
+        publishing = {"cam-keuken-camera-video"}
         asked = []
         def describe(asked_path, username, password, timeout=6):
             asked.append(asked_path)
@@ -198,7 +284,7 @@ class CameraChanges(unittest.TestCase):
         # The next camera takes its settings from a camera, not from the mix, and gets a number of its own.
         worker.change("add", self.req)
         added = worker.read(worker.ONVIF)["devices"][-1]
-        self.assertEqual((worker.read(worker.MEDIA)["paths"]["cam-" + added["name"]], added["ports"]["soap"]), ({}, 18084))
+        self.assertEqual((worker.read(worker.MEDIA)["paths"]["cam-" + added["name"]], added["ports"]["soap"]), (worker.JOINED, 18084))
         worker.change("remove", {"id": added["uuid"]})
         bridge_written = worker.BRIDGE.stat().st_mtime_ns
         self.assertEqual(worker.dispatch({"action": "remove", "id": cam["uuid"]}), {"name": "Voor en achter", "removed": True})
@@ -357,7 +443,7 @@ class CameraChanges(unittest.TestCase):
         self.assertEqual((address, title, url.split("/cast/")[0]), ("192.168.1.30", "Keuken camera", "http://192.168.1.5:8780"))
         path, key, part = web.CAST.fullmatch(urlsplit(url).path).groups()
         with patch.object(web, "MEDIA_KEY", "k3y"):
-            self.assertEqual((path, key, part), ("cam-keuken-camera", web.cast_key(path), "index.m3u8"))
+            self.assertEqual((path, key, part), ("cam-keuken-camera-video", web.cast_key(path), "index.m3u8"))
         def refuse(*args):
             raise cast.Refused("LOAD_FAILED")
         with patch.object(worker, "reader_status", return_value=200), patch.object(cast, "play", refuse):
@@ -433,7 +519,7 @@ class CameraChanges(unittest.TestCase):
             with self.assertRaisesRegex(worker.Problem, "geen video van Keuken camera"):
                 worker.dispatch(req)
         with patch.object(worker, "reader_status", return_value=200):
-            self.assertEqual(worker.dispatch(req)["url"], "/live/cam-keuken-camera/index.m3u8")
+            self.assertEqual(worker.dispatch(req)["url"], "/live/cam-keuken-camera-video/index.m3u8")
         with patch.object(worker, "reader_status", side_effect=TimeoutError):
             self.assertIsNone(worker.source_live(cam))
 
@@ -459,7 +545,7 @@ class CameraChanges(unittest.TestCase):
         self.assertEqual(users[0], self.media["authInternalUsers"][0])
         self.assertIn({"action": "publish", "path": path}, users[1]["permissions"])
         self.assertEqual(users[2], {"user": "test", "pass": self.req["password"],
-                                    "permissions": [{"action": "read", "path": path}]})
+                                    "permissions": [{"action": "read", "path": path}, {"action": "read", "path": path + "-video"}]})
         self.assertEqual(worker.read(worker.BRIDGE)["cameras"][-1]["device_id"], self.dev["device_id"])
         self.assertEqual(cam["display_name"], self.req["name"])
         self.assertEqual(cam["info"]["model"], "Nest Hub")
@@ -481,7 +567,8 @@ class CameraChanges(unittest.TestCase):
         self.assertIn("nest%40%231234@", cam["streams"][0]["rtsp"])
         rules = worker.read(worker.MEDIA)["authInternalUsers"]
         self.assertFalse(any(u["user"] == "test" and u["pass"] == "fixture" for u in rules))
-        self.assertEqual(rules[-1]["permissions"], [{"action": "read", "path": "cam-keuken-camera"}])
+        self.assertEqual(rules[-1]["permissions"], [{"action": "read", "path": "cam-keuken-camera"},
+                                                    {"action": "read", "path": "cam-keuken-camera-video"}])
 
     def test_password_rollback(self):
         with patch.object(worker, "confirm_reader", side_effect=[worker.Problem("test"), None]):
@@ -499,7 +586,7 @@ class CameraChanges(unittest.TestCase):
         self.assertEqual([c["device_id"] for c in worker.read(worker.BRIDGE)["cameras"]], [self.dev["device_id"]])
         media = worker.read(worker.MEDIA)
         self.assertEqual(list(media["paths"]), ["cam-" + added["name"]])
-        self.assertFalse(any(rule["path"] == "cam-keuken-camera" for u in media["authInternalUsers"] for rule in u["permissions"]))
+        self.assertFalse(any(rule["path"].startswith("cam-keuken-camera") for u in media["authInternalUsers"] for rule in u["permissions"]))
         worker.change("remove", {"id": added["uuid"]})
         media = worker.read(worker.MEDIA)
         # The next camera finds its publisher again, even with no camera left to copy from.

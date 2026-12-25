@@ -228,7 +228,7 @@ function castRow(cam) {
   };
   const chosen = () => choice.selectedOptions[0].textContent;
   const start = button("Casten", act("Casten…", () => "Te zien op " + chosen() + ". Het beeld loopt daar enkele seconden achter.",
-    () => api("cast", {...(cam.trial ? {ids: cam.trial} : {id: cam.id}), address: choice.value})));
+    () => api("cast", {...(cam.trial || {id: cam.id}), address: choice.value})));
   const stop = button("Stoppen", act("Stoppen…", () => "Gestopt op " + chosen() + ".", () => api("caststop", {address: choice.value})));
   const search = button("Casten naar…", act("Cast-apparaten zoeken…", () => choice.options.length ? "" : "Geen cast-apparaat met een scherm gevonden.", async () => {
     const {devices: found} = await api("castlist");
@@ -295,7 +295,7 @@ async function watch(cam, reconnect = true) {
   message("modalMessage", sound ? "Camera’s samenvoegen. Dit duurt enkele seconden…" : "Verbinding maken met " + cam.name + "…");
   startupTimer = setTimeout(interrupted, 60000);
   try {
-    const {url, silent = []} = await (cam.trial ? api("mix", {ids: cam.trial}) : api("view", {id: cam.id}));
+    const {url, silent = []} = await (cam.trial ? api("mix", cam.trial) : api("view", {id: cam.id}));
     if (epoch !== modalEpoch || video !== media) return;
     clearTimeout(startupTimer);
     startupTimer = setTimeout(interrupted, 45000);
@@ -321,6 +321,19 @@ async function watch(cam, reconnect = true) {
 function settings(cam) {
   modal(cam.name);
   if (cam.parts) el("fields").append(make("p", "Samengesteld uit " + cam.parts.join(", ") + ". NestUnifi voegt de beelden samen zolang iemand kijkt of een recorder opneemt. Dit beeld meldt zelf geen beweging."));
+  if (cam.parts && devices.some(c => cam.parts.includes(c.name) && c.kind === "DOORBELL")) {
+    const ring = button("Beeld bij aanbellen", () => {
+      modal("Beeld bij aanbellen");
+      const [label, choice] = doorbellField("savedMixDoorbell");
+      fillDoorbells(choice, devices.filter(c => cam.parts.includes(c.name)), cam.doorbell);
+      el("fields").append(label, choice,
+        make("p", "Bij een wijziging van deze instelling maakt de recorder kort opnieuw verbinding."));
+      onSubmit("Opslaan", () => api("mixdoorbell", {id: cam.id, doorbell: choice.value || null}));
+    });
+    ring.className = "action-option";
+    ring.prepend(icon("bell"));
+    el("fields").append(ring);
+  }
   if (cam.paused) el("fields").append(make("p", cam.parts ? "Dit samengestelde beeld is gepauzeerd en niet zichtbaar in je netwerk." : "Deze camera is gepauzeerd. NestUnifi vraagt Google geen beeld van haar en ze is niet zichtbaar in je netwerk."));
   if (cam.since) el("fields").append(make("p", "Beeld sinds " + when(cam.since * 1000) + (cam.drops ? " · " + cam.drops + (cam.drops === 1 ? " onderbreking" : " onderbrekingen") + " sinds NestUnifi startte." : " zonder onderbreking.")));
   if (cam.motion) el("fields").append(make("p", cam.motion.viewers && cam.motion.listeners ? "Een recorder haalt het beeld op en luistert naar bewegingsmeldingen."
@@ -784,6 +797,22 @@ function renderBackup(s) {
     make("h2", "Hulp bij een probleem"), make("p", "Het diagnosebestand bevat de versie, de toestand van elk onderdeel en de laatste logregels. Wachtwoorden, sleutels en de koppeling met Google staan er niet in; de namen en netwerkadressen van je camera’s wel. Voeg het toe als je een probleem meldt."),
     download("Diagnose downloaden", "diagnose", "diagnose"), note);
 }
+function doorbellField(id) {
+  const label = make("label", "Beeld bij aanbellen"), select = make("select");
+  label.htmlFor = select.id = id;
+  return [label, select];
+}
+function fillDoorbells(choice, cameras, selected) {
+  const bells = cameras.filter(cam => cam.kind === "DOORBELL");
+  choice.replaceChildren(new Option("Overzicht behouden", ""));
+  for (const cam of bells) {
+    const option = new Option(cam.name + " · 20 seconden groot" + (cam.still ? "" : " · meldingen niet beschikbaar"), cam.id);
+    option.disabled = !cam.still;
+    choice.add(option);
+    if (cam.id === selected) option.selected = true;
+  }
+  return bells.length > 0;
+}
 // Several cameras side by side in one picture, with the sound of all of them in one track: first to look at, then
 // as a camera of its own that a recorder can adopt.
 function showMix() {
@@ -797,33 +826,42 @@ function showMix() {
     label.append(check, cam.name + (cam.live ? "" : " · geen beeld"));
     return label;
   });
+  const [modeLabel, doorbell] = doorbellField("mixDoorbell");
+  const checked = () => checks.map(label => label.firstChild).filter(check => check.checked);
+  function updateDoorbells() {
+    const ids = checked().map(check => check.value);
+    modeLabel.hidden = doorbell.hidden = !fillDoorbells(doorbell, devices.filter(cam => ids.includes(cam.id)), doorbell.value);
+  }
+  for (const label of checks) label.firstChild.onchange = updateDoorbells;
+  updateDoorbells();
   // The chosen cameras, in the order of the list. Gives nothing and says why when the number does not fit.
   const chosen = () => {
-    const picked = checks.map(label => label.firstChild).filter(check => check.checked);
+    const picked = checked();
     const fits = picked.length >= 2 && picked.length <= 4;
     note.textContent = fits ? "" : "Kies twee tot vier camera’s.";
     note.classList.toggle("error", !fits);
-    return fits ? picked : null;
+    return fits ? {ids: picked.map(check => check.value), doorbell: doorbell.value || null} : null;
   };
   const look = button("Eerst bekijken", () => {
     const picked = chosen();
-    if (picked) watch({name: "Samengesteld beeld", trial: picked.map(check => check.value)});
+    if (picked) watch({name: picked.doorbell ? "Rondom huis" : "Samengesteld beeld", trial: picked});
   });
   look.className = "quiet";
   row.prepend(look);
   form.replaceChildren(make("p", "Kies twee tot vier camera’s. NestUnifi zet ze naast elkaar in één beeld en mengt hun geluid. Bekijk het resultaat eerst, of voeg het toe als camera: het krijgt dan een eigen adres in je netwerk en je adopteert het in UniFi Protect zoals elke andere camera."),
-    make("p", "Het samenvoegen kost rekenkracht zolang iemand kijkt. Neemt Protect het beeld doorlopend op, dan is dat de hele dag."), ...checks, row, note);
+    make("p", "Het samenvoegen kost rekenkracht zolang iemand kijkt. Neemt Protect het beeld doorlopend op, dan is dat de hele dag."), ...checks, modeLabel, doorbell, row, note);
   form.onsubmit = e => {
     e.preventDefault();
     const picked = chosen();
     if (!picked) return;
     modal("Samengesteld beeld toevoegen");
-    el("fields").append(make("p", picked.map(check => check.parentNode.textContent).join(" + ")));
-    const field = inputName("Samengesteld beeld"), password = passwordFields();
+    const cameras = picked.ids.map(id => devices.find(cam => cam.id === id));
+    el("fields").append(make("p", cameras.map(cam => cam.name).join(" + ")));
+    const field = inputName(picked.doorbell ? "Rondom huis" : "Samengesteld beeld"), password = passwordFields();
     field.select();
-    el("fields").append(make("p", "Adopteer het beeld in UniFi Protect met gebruikersnaam " + devices.find(cam => cam.id === picked[0].value).username + " en dit wachtwoord."));
+    el("fields").append(make("p", "Adopteer het beeld in UniFi Protect met gebruikersnaam " + cameras[0].username + " en dit wachtwoord."));
     onSubmit("Toevoegen", async () => {
-      const result = await api("mixadd", {ids: picked.map(check => check.value), name: field.value, password: password.value});
+      const result = await api("mixadd", {...picked, name: field.value, password: password.value});
       el("mix").hidden = true;
       el("overview").hidden = false;
       return result;

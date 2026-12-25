@@ -10,6 +10,7 @@ import sys
 import threading
 import time
 from pathlib import Path
+from urllib.parse import urlsplit
 
 APP = Path("/app")
 SOURCE = Path("private/onvif/config.yaml")
@@ -155,7 +156,12 @@ def device_config(cam):
     device = cam.copy()
     device.pop("kind", None)
     device.pop("paused", None)
-    device.pop("mix", None)
+    # A recorder gets the own path, with picture and sound. The stills of a camera come from the path with the picture
+    # alone, because asking for the own path makes the media server start the mixer.
+    picture = "" if device.pop("mix", None) else "-video"
+    device["streams"] = [dict(stream, sound=urlsplit(stream["rtsp"]).path, rtsp=stream["rtsp"] + picture)
+                         for stream in device["streams"]]
+    device.pop("doorbell", None)
     name = device.pop("display_name", cam["name"])
     device.update(name=name, ports={"soap": 80, "rtsp": 554})
     return {"server": {"discovery": True}, "web": {"enabled": False}, "devices": [device]}

@@ -119,10 +119,11 @@ class Wizard(unittest.TestCase):
         publisher, mixer, reader = media["authInternalUsers"]
         self.assertIn(":" + publisher["pass"] + "@", bridge["media"]["rtsp_base_url"])
         # The bridge publishes the camera and, beside it, the sound of every camera. Only the mixer reads that.
-        self.assertEqual(publisher["permissions"], [{"action": "publish", "path": worker.SOUND}, {"action": "publish", "path": path}])
-        self.assertEqual(reader["permissions"], [{"action": "read", "path": path}])
+        self.assertEqual(publisher["permissions"], [{"action": "publish", "path": worker.VIDEO}, {"action": "publish", "path": worker.SOUND},
+                                                    {"action": "publish", "path": path}])
+        self.assertEqual(reader["permissions"], [{"action": "read", "path": path}, {"action": "read", "path": path + "-video"}])
         self.assertEqual(mixer["user"], worker.MIXER)
-        self.assertEqual(set(media["paths"]), {worker.SOUND, path})
+        self.assertEqual(set(media["paths"]), {worker.VIDEO, worker.SOUND, path})
         self.assertEqual(self.ask("setup")["cameras"], 1)
 
     def test_link_check_follows_google_and_relinking_restarts_the_bridge(self):
@@ -200,11 +201,11 @@ class Wizard(unittest.TestCase):
             self.ask("restore", backup=saved)
 
     def test_backup_brings_a_mix_back_with_a_command_of_nestunifi_itself(self):
-        self.devices.append({"device_id": "enterprises/p/devices/b", "type": "CAMERA", "name": "Oprit", "protocols": ["WEB_RTC"]})
+        self.devices.append({"device_id": "enterprises/p/devices/b", "type": "DOORBELL", "name": "Deurbel", "protocols": ["WEB_RTC"]})
         self.linked_with_camera()
-        self.ask("add", id=self.ask("discover")["available"][0]["id"], name="Oprit", password="oprit-camera-1")
+        self.ask("add", id=self.ask("discover")["available"][0]["id"], name="Deurbel", password="deur-camera-1")
         parts = [c["uuid"] for c in worker.read(worker.ONVIF)["devices"]]
-        self.ask("mixadd", ids=parts, name="Buiten", password="mix-camera-1")
+        self.ask("mixadd", ids=parts, name="Buiten", password="mix-camera-1", doorbell=parts[1])
         # Connecting Google Cloud again gives every camera its motion address. A mix has none and is left alone.
         self.ask("code", code="4/qrstuvwx", state=self.consent("cloud")[1])
         saved = json.loads(json.dumps(self.ask("backup")))
@@ -212,8 +213,10 @@ class Wizard(unittest.TestCase):
         mix = worker.read(worker.ONVIF)["devices"][-1]
         path = worker.stream_path(mix)
         self.assertTrue(old["paths"][path]["runOnDemand"].startswith("python3 -IB /app/mixer.py " + path + " cam-device-"))
+        self.assertTrue(old["paths"][path]["runOnDemand"].endswith("--doorbell 1 127.0.0.2"))
         self.fresh_installation()
         for broken in ({"mix": parts[:1]}, {"mix": parts + ["unknown"]}, {"mix": [parts[0], mix["uuid"]]}, {"mix": "x"},
+                       {"doorbell": parts[0]}, {"doorbell": "not-a-member"},
                        {"streams": [dict(mix["streams"][0], rtsp="rtsp://mediamtx:8554/cam-other")]}):
             devices = saved["files"]["onvif/config.yaml"]["devices"]
             wrong = dict(saved["files"], **{"onvif/config.yaml": {"devices": devices[:-1] + [dict(devices[-1], **broken)]}})
@@ -298,7 +301,7 @@ class Wizard(unittest.TestCase):
             if camera["hears"]:
                 camera["delivered"] = "2026-11-26T10:00:00Z"
             return 200, b""
-        with patch.object(worker, "camera_call", call), patch.object(worker.time, "sleep", lambda s: None):
+        with patch.object(worker.camera_events, "camera_call", call), patch.object(worker.time, "sleep", lambda s: None):
             with self.assertRaisesRegex(worker.Problem, "Geen recorder luistert"):
                 self.ask("motiontest", id=cam["uuid"])
             camera.update(listeners=1, active=True)
@@ -308,7 +311,7 @@ class Wizard(unittest.TestCase):
             self.assertEqual(self.ask("motiontest", id=cam["uuid"]), {"delivered": True})
             camera.update(hears=False)
             self.assertEqual(self.ask("motiontest", id=cam["uuid"]), {"delivered": False})
-        with patch.object(worker, "camera_call", lambda *a, **k: (None, b"")):
+        with patch.object(worker.camera_events, "camera_call", lambda *a, **k: (None, b"")):
             with self.assertRaisesRegex(worker.Problem, "niet aan"):
                 self.ask("motiontest", id=cam["uuid"])
 

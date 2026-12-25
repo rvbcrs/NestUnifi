@@ -1,0 +1,67 @@
+--- a/internal/config/config.go
++++ b/internal/config/config.go
+@@ -85,6 +85,9 @@
+ 	Height    int    `yaml:"height"`
+ 	Framerate int    `yaml:"framerate"`
+ 	Bitrate   int    `yaml:"bitrate"`
++	// Sound is the path that carries this picture together with sound (AAC, stereo, 48 kHz). ONVIF clients get
++	// it instead of the path in RTSP. Empty = the stream has no sound.
++	Sound string `yaml:"sound,omitempty"`
+ 	// ProxyPort must be set when this stream's upstream host:port differs from
+ 	// the primary stream's; otherwise it shares Device.Ports.RTSP.
+ 	ProxyPort int `yaml:"proxy_port,omitempty"`
+--- a/internal/onvif/media.go
++++ b/internal/onvif/media.go
+@@ -52,12 +52,6 @@
+ 		s.getSnapshotUri(w, r, req)
+ 	case "GetGuaranteedNumberOfVideoEncoderInstances":
+ 		write(w, s.guaranteedInstances())
+-	case "GetAudioSources":
+-		write(w, "<trt:GetAudioSourcesResponse></trt:GetAudioSourcesResponse>")
+-	case "GetAudioSourceConfigurations":
+-		write(w, "<trt:GetAudioSourceConfigurationsResponse></trt:GetAudioSourceConfigurationsResponse>")
+-	case "GetAudioEncoderConfigurations":
+-		write(w, "<trt:GetAudioEncoderConfigurationsResponse></trt:GetAudioEncoderConfigurationsResponse>")
+ 	case "GetAudioDecoderConfigurations":
+ 		write(w, "<trt:GetAudioDecoderConfigurationsResponse></trt:GetAudioDecoderConfigurationsResponse>")
+ 	case "GetAudioOutputs":
+@@ -67,7 +61,9 @@
+ 	case "GetOSDs":
+ 		write(w, "<trt:GetOSDsResponse></trt:GetOSDsResponse>")
+ 	default:
+-		soap.WriteActionNotSupported(w, req.Action)
++		if !s.handleAudio(w, req) {
++			soap.WriteActionNotSupported(w, req.Action)
++		}
+ 	}
+ }
+ 
+@@ -138,9 +134,13 @@
+ // profileBody renders the inner nodes (Name, VSC, VEC) shared by GetProfiles
+ // and GetProfile.
+ func (s *Server) profileBody(st *config.Stream) string {
++	source, encoder := "", ""
++	if st.Sound != "" {
++		source, encoder = s.audioSourceConfig("tt:AudioSourceConfiguration"), audioEncoderConfig("tt:AudioEncoderConfiguration", st)
++	}
+ 	return "<tt:Name>" + soap.XMLEscape(st.ProfileToken()) + "</tt:Name>" +
+-		s.videoSourceConfig("VideoSourceConfiguration") +
+-		videoEncoderConfig("VideoEncoderConfiguration", st)
++		s.videoSourceConfig("VideoSourceConfiguration") + source +
++		videoEncoderConfig("VideoEncoderConfiguration", st) + encoder
+ }
+ 
+ func (s *Server) profiles() string {
+@@ -326,7 +326,11 @@
+ 	}
+ 	// Credentials never appear in the advertised URI: it points at the local
+ 	// RTSP proxy port, which forwards to the authenticated upstream.
+-	uri := fmt.Sprintf("rtsp://%s:%d%s", s.hostname(r), s.dev.ProxyPortFor(st), st.PathQuery())
++	path := st.PathQuery()
++	if st.Sound != "" {
++		path = st.Sound
++	}
++	uri := fmt.Sprintf("rtsp://%s:%d%s", s.hostname(r), s.dev.ProxyPortFor(st), path)
+ 	write(w, mediaURIBody("GetStreamUriResponse", uri))
+ }
+ 
