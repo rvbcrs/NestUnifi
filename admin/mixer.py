@@ -6,16 +6,19 @@ The media server runs this while someone watches a mix or a recorder reads a cam
 import argparse
 import base64
 import json
+import os
 import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
+from collections import deque
 from datetime import datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # MediaMTX runs this script with -I.
-from camera_events import motion
+from camera_events import camera_call, motion
 
 MEDIA = "/media-config/mediamtx.yml"
 USER = "nestunifi-mixer"  # The media server user that reads the cameras and publishes the mix.
@@ -30,6 +33,12 @@ SILENCE = ["-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo"]
 SOURCE = "rtsp://%s:%s@127.0.0.1:8554/"
 WIDTH, HEIGHT, RATE = 640, 360, 15  # One tile. A row holds two.
 FOCUS_SECONDS = 20
+# When there is sound: this many dB above what is usual at that camera, and at least this loud. Sound from a distance is
+# soft and every microphone hums differently, so the owner chooses between these for each camera.
+LEVELS = {"off": None, "low": (18, -35), "normal": (12, -45), "high": (6, -55)}
+LEVEL = "lavfi.astats.Overall.RMS_level"
+BADGES = Path(__file__).resolve().parent / "assets"
+FULL_RATE = 30  # Of one camera whose picture is encoded again to put the badges in.
 
 
 def describe(path, username, password, timeout=6):
@@ -47,22 +56,57 @@ def size(tiles, automatic=False):
     return 2 * WIDTH, 2 * HEIGHT if automatic else (tiles + 1) // 2 * HEIGHT
 
 
-def join(camera, sound, source):
+def fit(width, height):
+    return (f"scale={width}:{height}:force_original_aspect_ratio=decrease:force_divisible_by=2,"
+            f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1")
+
+
+def metered(source, name, pipe):
+    """Pass a sound on as [name] and write how loud it is to this pipe, twice a second."""
+    return (f"{source}asplit[{name}][ear{pipe}];[ear{pipe}]asetnsamples=n=24000,"
+            "astats=metadata=1:reset=1:measure_perchannel=none:measure_overall=RMS_level,"
+            f"ametadata=mode=print:key={LEVEL}:file='pipe\\:{pipe}':direct=1,anullsink")
+
+
+def badged(source, name, tile, height):
+    """Put the badges for motion and sound in the upper right corner of a picture. They stay hidden until show()."""
+    side = max(28, height // 32 * 2)
+    gap = side // 3
+    return [f"movie={BADGES}/badge-{kind}.png,scale={side}:{side}[{kind}{tile}]" for kind in ("motion", "sound")] + [
+        f"{source}[motion{tile}]overlay@motion{tile}=W-w-{gap}:{gap}:enable=0[half{tile}]",
+        f"[half{tile}][sound{tile}]overlay@sound{tile}=W-2*w-{2 * gap}:{gap}:enable=0{name}"]
+
+
+def join(camera, sound, source, pipe=None, icons=None):
     """The ffmpeg for one camera: its picture as it is, and its sound or silence in a form UniFi Protect accepts.
 
     Picture and sound come from one source, so they share a clock. Two sources each count from their own first packet,
-    which put them up to half a second apart. When the sound falls silent, the picture waits for it half a second."""
-    return ["ffmpeg", "-nostdin", "-loglevel", "error", "-rtsp_transport", "tcp", "-analyzeduration", "0",
+    which put them up to half a second apart. When the sound falls silent, the picture waits for it half a second.
+
+    `pipe` gets the loudness. `icons` is the size of the picture when the badges go in, which means encoding it again."""
+    graph, picture, audio = [], "0:v", "0:a" if sound else "1:a"
+    if pipe is not None:
+        graph.append(metered("[0:a]", "a", pipe))
+        audio = "[a]"
+    if icons:
+        graph += [f"[0:v]fps={FULL_RATE},{fit(*icons)}[plain]", *badged("[plain]", "[v]", 0, icons[1])]
+        picture = "[v]"
+    encoder = ["-c:v", "libx264", "-preset", "veryfast", "-tune", "zerolatency", "-pix_fmt", "yuv420p",
+               "-g", str(2 * FULL_RATE), "-b:v", "4000k", "-maxrate", "4000k", "-bufsize", "8000k"]
+    return ["ffmpeg", "-stdin" if icons else "-nostdin", "-loglevel", "error", "-rtsp_transport", "tcp", "-analyzeduration", "0",
             "-i", source + camera + (SOUND if sound else VIDEO), *([] if sound else SILENCE),
-            "-map", "0:v", "-c:v", "copy", "-copyinkf:v", "-map", "0:a" if sound else "1:a", *AAC, *([] if sound else ["-shortest"]),
+            *(["-filter_complex", ";".join(graph)] if graph else []),
+            "-map", picture, *(encoder if icons else ["-c:v", "copy", "-copyinkf:v"]),
+            "-map", audio, *AAC, *([] if sound else ["-shortest"]),
             "-max_interleave_delta", "500000", *PUBLISH, source + camera]
 
 
-def command(target, videos, sounds, source, doorbell=None):
+def command(target, videos, sounds, source, doorbell=None, pipes=None, icons=()):
     """The ffmpeg for one mix. `videos` has an entry per tile: a path, or None for a camera without a picture
-    now, whose tile stays black."""
+    now, whose tile stays black. `pipes` names the pipe for the loudness of a sound, `icons` the tiles with badges."""
+    pipes = pipes or {}
     switching = doorbell is not None and videos[doorbell] is not None
-    args = ["ffmpeg", "-stdin" if switching else "-nostdin", "-loglevel", "error"]
+    args = ["ffmpeg", "-stdin" if switching or icons else "-nostdin", "-loglevel", "error"]
     shown = [path for path in videos if path]
     for path in shown:
         # Every source counts time from its first packet. Opening them without a look ahead keeps those moments
@@ -72,10 +116,6 @@ def command(target, videos, sounds, source, doorbell=None):
     if not sounds:
         args += SILENCE
 
-    def fit(width, height):
-        return (f"scale={width}:{height}:force_original_aspect_ratio=decrease:force_divisible_by=2,"
-                f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1")
-
     graph, used = [], 0
     for tile, path in enumerate(videos):
         if path:
@@ -84,7 +124,10 @@ def command(target, videos, sounds, source, doorbell=None):
                 graph.append(picture + "split[tile][bell]")
                 graph.append("[bell]" + fit(2 * WIDTH, 2 * HEIGHT) + "[closeup]")
                 picture = "[tile]"
-            graph.append(picture + fit(WIDTH, HEIGHT) + f"[v{tile}]")
+            if tile in icons:
+                graph += [picture + fit(WIDTH, HEIGHT) + f"[plain{tile}]", *badged(f"[plain{tile}]", f"[v{tile}]", tile, HEIGHT)]
+            else:
+                graph.append(picture + fit(WIDTH, HEIGHT) + f"[v{tile}]")
             used += 1
         else:
             graph.append("color=black:size=%dx%d:rate=%d[v%d]" % (WIDTH, HEIGHT, RATE, tile))
@@ -98,8 +141,14 @@ def command(target, videos, sounds, source, doorbell=None):
     args += ["-map", "[v]", "-c:v", "libx264", "-preset", "veryfast", "-tune", "zerolatency", "-pix_fmt", "yuv420p",
              "-g", str(2 * RATE), "-b:v", "1500k", "-maxrate", "1500k", "-bufsize", "3000k"]
     if sounds:
-        graph.append("".join("[%d:a]" % i for i, path in enumerate(shown) if path + SOUND in sounds)
-                     + "amix=inputs=%d:duration=shortest:normalize=0[a]" % len(sounds))
+        heard = []
+        for i, path in enumerate(shown):
+            if path + SOUND in pipes:
+                graph.append(metered(f"[{i}:a]", f"a{i}", pipes[path + SOUND]))
+                heard.append(f"[a{i}]")
+            elif path + SOUND in sounds:
+                heard.append(f"[{i}:a]")
+        graph.append("".join(heard) + "amix=inputs=%d:duration=shortest:normalize=0[a]" % len(sounds))
         args += ["-map", "[a]", *AAC]
     else:
         args += ["-map", "%d:a" % used, *AAC]
@@ -117,7 +166,51 @@ def chime_end(address):
         return 0
 
 
-def main(target, cameras, doorbell=None, address=None):
+class Ear:
+    """Tells a sound from the usual noise at a camera, which it keeps learning from the last two minutes. What goes on
+    longer than that, such as a fan, becomes the usual noise."""
+
+    def __init__(self, level):
+        self.rise, self.least = LEVELS[level]
+        self.heard = deque(maxlen=240)
+
+    def hears(self, loudness):
+        if not loudness > -90:  # Complete silence measures as minus infinity, or as no number at all.
+            loudness = -90.0
+        usual = sorted(self.heard)[len(self.heard) // 10] if len(self.heard) >= 10 else None
+        self.heard.append(loudness)
+        return usual is not None and loudness >= self.least and loudness - usual >= self.rise
+
+
+def listen(pipe, address, level):
+    """Read the loudness ffmpeg measures and tell the camera's private listener about every sound."""
+    ear, told = Ear(level), -9.0
+    with open(pipe) as lines:
+        for line in lines:
+            name, _, value = line.strip().partition("=")
+            if name == LEVEL and ear.hears(float(value)) and time.monotonic() - told >= 2:
+                told = time.monotonic()
+                camera_call(address, "POST", "/trigger/event?kind=sound")
+
+
+def show(watched, shown, again):
+    """The orders that make the badges follow what the cameras see and hear. `shown` keeps what they are now."""
+    orders = ""
+    for tile, (address, _) in watched.items():
+        now = motion(address)
+        if now is None:  # The listener starts over when a camera's settings change. Leave the badges until it is back.
+            continue
+        for kind, seen in (("motion", now.get("active")), ("sound", now.get("sound"))):
+            seen = bool(seen)
+            if shown.get((kind, tile), False) != seen or (again and seen):
+                orders += "coverlay@%s%d -1 enable %d\n" % (kind, tile, seen)
+                shown[kind, tile] = seen
+    return orders
+
+
+def main(target, cameras, doorbell=None, address=None, watched=None, icons=None):
+    """`watched` holds, for each tile whose camera has a private listener, its address and how well to listen."""
+    watched = watched or {}
     with open(MEDIA) as f:
         password = next(user["pass"] for user in json.load(f)["authInternalUsers"] if user.get("user") == USER)
 
@@ -134,34 +227,51 @@ def main(target, cameras, doorbell=None, address=None):
     silent = [path + SOUND for path in videos if path and path + SOUND not in sounds]
     switching = doorbell is not None and videos[doorbell] is not None
     source = SOURCE % (USER, password)
+    watched = {tile: camera for tile, camera in watched.items() if videos[tile]}
+    ears = {cameras[tile] + SOUND: (*os.pipe(), *camera) for tile, camera in watched.items()
+            if cameras[tile] + SOUND in sounds and LEVELS[camera[1]]}
+    pipes = {path: ear[1] for path, ear in ears.items()}
     if cameras == [target]:
-        args = join(target, bool(sounds), source)
+        args = join(target, bool(sounds), source, pipes.get(target + SOUND), icons if watched else None)
     else:
-        args = command(target, videos, sounds, source, doorbell)
-    mix = subprocess.Popen(args, stdin=subprocess.PIPE) if switching else subprocess.Popen(args)
+        args = command(target, videos, sounds, source, doorbell, pipes, watched if icons else ())
+    badges = bool(icons and watched)
+    options = dict({"stdin": subprocess.PIPE} if switching or badges else {}, **({"pass_fds": list(pipes.values())} if pipes else {}))
+    mix = subprocess.Popen(args, **options)
+    for heard, written, *camera in ears.values():
+        os.close(written)
+        threading.Thread(target=listen, args=(heard, *camera), daemon=True).start()
     for number in (signal.SIGINT, signal.SIGTERM):
         signal.signal(number, lambda *_: mix.terminate())
-    checks, focused, until = 0, False, 0
+    checks, focused, until, shown, again = 0, False, 0, {}, False
     next_check = time.monotonic() + 30
     while True:
         try:
-            return mix.wait(timeout=0.5 if switching else 30)
+            return mix.wait(timeout=0.5 if switching or badges else 30)
         except subprocess.TimeoutExpired:
             pass
-        if switching:
-            # Keep the last deadline through a brief listener outage. A second ring extends it.
-            until = max(until, chime_end(address))
-            active = time.time() < until
-            if active != focused:
+        if switching or badges:
+            orders = ""
+            if switching:
+                # Keep the last deadline through a brief listener outage. A second ring extends it.
+                until = max(until, chime_end(address))
+                active = time.time() < until
+                if active != focused:
+                    orders = f"cstreamselect@view -1 map {int(active)}\n"
+                    focused = active
+            if badges:
+                # When Google changes the size of a picture, ffmpeg builds its filters anew, with the badges hidden.
+                orders += show(watched, shown, again)
+                again = False
+            if orders:
                 try:
-                    mix.stdin.write(f"cstreamselect@view -1 map {int(active)}\n".encode())
+                    mix.stdin.write(orders.encode())
                     mix.stdin.flush()
                 except BrokenPipeError:
                     return mix.wait()
-                focused = active
             if time.monotonic() < next_check:
                 continue
-            next_check = time.monotonic() + 30
+            next_check, again = time.monotonic() + 30, True
         checks += 1
         # A camera that is back gets its tile by starting over. Its sound can come a moment after its picture,
         # so that is looked for during the first two minutes only: many cameras never have any.
@@ -174,6 +284,9 @@ if __name__ == "__main__":
     parser.add_argument("target")
     parser.add_argument("cameras", nargs="+")
     parser.add_argument("--doorbell", nargs=2, metavar=("TILE", "ADDRESS"))
+    parser.add_argument("--watch", nargs=3, action="append", default=[], metavar=("TILE", "ADDRESS", "LEVEL"))
+    parser.add_argument("--icons", nargs=2, type=int, metavar=("WIDTH", "HEIGHT"))
     options = parser.parse_args()
     tile, address = options.doorbell or (None, None)
-    sys.exit(main(options.target, options.cameras, int(tile) if tile is not None else None, address))
+    sys.exit(main(options.target, options.cameras, int(tile) if tile is not None else None, address,
+                  {int(number): camera for number, *camera in options.watch}, options.icons))

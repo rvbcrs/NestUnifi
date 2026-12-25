@@ -55,7 +55,7 @@ class CameraChanges(unittest.TestCase):
 
     def test_installation_from_before_the_mix_gets_sound_paths_and_a_mixer(self):
         media = json.loads(json.dumps(self.media))
-        self.assertTrue(worker.prepare(media, self.bridge))
+        self.assertTrue(worker.prepare(media, self.bridge, self.onvif["devices"]))
         reader, publisher, mixer = media["authInternalUsers"]
         # A recorder keeps its login and may now read the path that has the sound too.
         self.assertEqual(reader, dict(self.media["authInternalUsers"][0], permissions=[
@@ -66,7 +66,7 @@ class CameraChanges(unittest.TestCase):
         self.assertEqual((mixer["user"], len(mixer["pass"])), (worker.MIXER, 48))
         self.assertEqual(set(media["paths"]), {"cam-keuken-camera", worker.VIDEO, worker.SOUND})
         self.assertEqual(media["paths"]["cam-keuken-camera"]["runOnDemand"], "python3 -IB /app/mixer.py $MTX_PATH $MTX_PATH")
-        self.assertFalse(worker.prepare(media, self.bridge))
+        self.assertFalse(worker.prepare(media, self.bridge, self.onvif["devices"]))
 
     def two_cameras(self):
         garden = dict(self.onvif["devices"][0], name="Tuin", uuid="garden-id", mac="02:ab:cd:ef:00:02",
@@ -74,7 +74,7 @@ class CameraChanges(unittest.TestCase):
             dict(self.onvif["devices"][0]["streams"][0], rtsp="rtsp://test:fixture@mediamtx:8554/cam-tuin")])
         self.onvif["devices"].append(garden)
         self.bridge["cameras"].append({"device_id": "enterprises/test/devices/garden", "name": "Tuin", "onvif": {"ip": "127.0.0.2"}})
-        worker.prepare(self.media, self.bridge)
+        worker.prepare(self.media, self.bridge, self.onvif["devices"])
         self.media["paths"]["cam-tuin"] = {}
         self.media["authInternalUsers"][0]["permissions"].append({"action": "read", "path": "cam-tuin"})
         for path, data in [(worker.ONVIF, self.onvif), (worker.BRIDGE, self.bridge), (worker.MEDIA, self.media)]:
@@ -150,7 +150,7 @@ class CameraChanges(unittest.TestCase):
         with patch.object(worker, "describe", return_value=200), patch.object(time, "sleep"):
             worker.mix({"ids": ids, "doorbell": ids[1]})
         route = worker.read(worker.MEDIA)["paths"]["mix"]["runOnDemand"]
-        self.assertTrue(route.endswith("cam-tuin cam-keuken-camera --doorbell 1 127.0.0.1"))
+        self.assertTrue(route.endswith("cam-tuin cam-keuken-camera --watch 1 127.0.0.1 normal --doorbell 1 127.0.0.1"))
         worker.change("mixadd", {"ids": ids, "name": "Rondom huis", "password": "mix-camera-1"})
         cam = worker.read(worker.ONVIF)["devices"][-1]
         path = worker.stream_path(cam)
@@ -172,6 +172,105 @@ class CameraChanges(unittest.TestCase):
         worker.replace(worker.BRIDGE, self.bridge)
         with self.assertRaisesRegex(worker.Problem, "Google-meldingen"):
             worker.change("mixdoorbell", req)
+
+    def test_owner_chooses_how_well_to_listen_and_where_the_badges_go(self):
+        self.two_cameras()
+        made = worker.dispatch({"action": "mixadd", "ids": ["fixed-id", "garden-id"], "name": "Samen", "password": "mix-camera-1"})
+        mix = next(c for c in worker.read(worker.ONVIF)["devices"] if c.get("display_name") == made["name"])
+        # Without events there is nothing to show and nowhere to report a sound.
+        with self.assertRaisesRegex(worker.Problem, "stap 2"):
+            worker.dispatch({"action": "indicators", "id": "fixed-id", "icons": True})
+        bridge = worker.read(worker.BRIDGE)
+        bridge["events"] = {"onvif": True}
+        for entry, device in zip(bridge["cameras"], self.onvif["devices"]):
+            entry.update(event={}, onvif=dict(entry["onvif"], mac=device["mac"]))
+        worker.replace(worker.BRIDGE, bridge)
+        written = worker.BRIDGE.stat().st_mtime_ns
+        routes = lambda: {path: conf["runOnDemand"].split("mixer.py ")[1] for path, conf in worker.read(worker.MEDIA)["paths"].items() if conf}
+        choose = lambda camera_id, **choice: worker.dispatch(dict(choice, action="indicators", id=camera_id))
+        self.assertEqual(choose("fixed-id", sound="high", icons=True), {"name": "Keuken camera"})
+        mixed = worker.stream_path(mix)
+        self.assertEqual(routes(), {
+            "cam-keuken-camera": "cam-keuken-camera cam-keuken-camera --watch 0 127.0.0.1 high --icons 1920 1080",
+            "cam-tuin": "cam-tuin cam-tuin --watch 0 127.0.0.2 normal",
+            mixed: mixed + " cam-keuken-camera cam-tuin --watch 0 127.0.0.1 high --watch 1 127.0.0.2 normal"})
+        chosen = worker.read(worker.ONVIF)["devices"][0]
+        self.assertEqual((chosen["sound"], chosen["icons"]), ("high", True))
+        for ours in ("sound", "icons"):
+            self.assertNotIn(ours, device_config(chosen)["devices"][0])
+        choose(mix["uuid"], icons=True)
+        self.assertTrue(routes()[mixed].endswith(" --icons 1280 360"))
+        # The mixer makes the picture in the size the camera announces.
+        with patch.object(worker, "test_stream", return_value={"live": True, "width": 960, "height": 1280}):
+            worker.dispatch({"action": "profile", "id": "fixed-id"})
+        self.assertTrue(routes()["cam-keuken-camera"].endswith("--icons 960 1280"))
+        # The start of a new version finds everything in place, and a backup comes back with the same commands.
+        self.assertFalse(worker.prepare(worker.read(worker.MEDIA), worker.read(worker.BRIDGE), worker.read(worker.ONVIF)["devices"]))
+        files = {"bridge/config.yaml": dict(worker.read(worker.BRIDGE), google={}), "media/mediamtx.yml": worker.read(worker.MEDIA),
+                 "onvif/config.yaml": worker.read(worker.ONVIF)}
+        self.assertEqual(worker.restored(json.loads(json.dumps(files)))[1]["paths"], files["media/mediamtx.yml"]["paths"])
+        for field, wrong in (("sound", "high; reboot"), ("icons", "yes")):
+            broken = json.loads(json.dumps(files))
+            broken["onvif/config.yaml"]["devices"][0][field] = wrong
+            with self.assertRaises(TypeError):
+                worker.restored(broken)
+        broken = json.loads(json.dumps(files))
+        broken["onvif/config.yaml"]["devices"][0]["streams"][0]["width"] = "1 --doorbell"
+        with self.assertRaises(TypeError):
+            worker.restored(broken)
+        for wrong in ("loud", None, ["high"]):
+            with self.assertRaisesRegex(worker.Problem, "gevoelig"):
+                choose("fixed-id", sound=wrong)
+        choose("fixed-id")
+        self.assertNotIn("sound", worker.read(worker.ONVIF)["devices"][0])
+        self.assertNotIn("icons", worker.read(worker.ONVIF)["devices"][0])
+        self.assertEqual(worker.BRIDGE.stat().st_mtime_ns, written)  # The bridge has no part in this and does not restart.
+
+    def test_sound_is_what_rises_above_the_usual_noise(self):
+        def heard(level, *loudness):
+            ear = mixer.Ear(level)
+            return [ear.hears(value) for value in loudness]
+        noise = [-50.0, -52.0] * 10
+        self.assertEqual(heard("normal", *noise, -30.0, -51.0)[-2:], [True, False])
+        self.assertEqual([heard(level, *noise, -41.0)[-1] for level in ("low", "normal", "high")], [False, False, True])
+        self.assertFalse(any(heard("high", -90.0, -20.0, -20.0)), "nothing is known yet")
+        silence = [float("-inf"), float("nan")] * 10
+        self.assertEqual(heard("normal", *silence, -60.0, -40.0)[-2:], [False, True])
+        # A fan that keeps running becomes the usual noise.
+        fan = heard("normal", *noise, *[-30.0] * 240)
+        self.assertEqual((fan[20], fan[-1]), (True, False))
+
+    def test_mixer_reports_sound_and_keeps_the_badges_up_to_date(self):
+        told = []
+        lines = "frame:0\n" + "".join("%s=%s\n" % (mixer.LEVEL, value) for value in ["-55.0"] * 12 + ["-20.0"] * 6)
+        reading, writing = os.pipe()
+        with open(writing, "w") as f:
+            f.write(lines)
+        with patch.object(mixer, "camera_call", lambda *call: told.append(call)):
+            mixer.listen(reading, "127.0.0.4", "normal")
+        self.assertEqual(told, [("127.0.0.4", "POST", "/trigger/event?kind=sound")])  # Once every two seconds at most.
+        seen = {"127.0.0.4": {"active": True, "sound": False}, "127.0.0.5": None}
+        watched, shown = {0: ("127.0.0.4", "normal"), 2: ("127.0.0.5", "off")}, {}
+        with patch.object(mixer, "motion", seen.get):
+            self.assertEqual(mixer.show(watched, shown, False), "coverlay@motion0 -1 enable 1\n")
+            self.assertEqual(mixer.show(watched, shown, False), "")
+            self.assertEqual(mixer.show(watched, shown, True), "coverlay@motion0 -1 enable 1\n")
+            seen["127.0.0.4"] = {"active": False, "sound": True}
+            self.assertEqual(mixer.show(watched, shown, False), "coverlay@motion0 -1 enable 0\ncoverlay@sound0 -1 enable 1\n")
+
+    def test_picture_is_only_encoded_again_for_the_badges(self):
+        source = "rtsp://u:p@127.0.0.1:8554/"
+        plain = mixer.join("a", True, source, 7)
+        self.assertEqual((plain[plain.index("-c:v") + 1], plain[plain.index("-filter_complex") + 1].count("overlay")), ("copy", 0))
+        self.assertIn("file='pipe\\:7'", plain[plain.index("-filter_complex") + 1])
+        self.assertIn("-nostdin", plain)
+        with_badges = mixer.join("a", False, source, None, (1920, 1080))
+        self.assertEqual((with_badges[with_badges.index("-c:v") + 1], with_badges[1]), ("libx264", "-stdin"))
+        graph = mixer.command("out", ["a", None, "c"], ["a-audio", "c-audio"], source, None, {"c-audio": 9}, {2: None})
+        graph = graph[graph.index("-filter_complex") + 1]
+        self.assertIn("overlay@motion2", graph)
+        self.assertNotIn("overlay@motion0", graph)
+        self.assertIn("[0:a][a1]amix=inputs=2:", graph)
 
     def test_doorbell_deadline_uses_the_time_of_the_chime_only(self):
         for detected, deadline in [({"person": "1970-01-01T00:01:00Z"}, 0), ({"chime": "invalid"}, 0),
@@ -329,8 +428,8 @@ class CameraChanges(unittest.TestCase):
 
     def test_service_output_is_passed_on_and_kept(self):
         with patch.object(runtime, "LOG", Path("log.txt")), patch.object(runtime.sys, "stdout", io.StringIO()) as shown:
-            runtime.spawn(["sh", "-c", "echo started; echo failed >&2"]).wait()
-            # A thread passes each line on, to the container log first and then to the file.
+            runtime.spawn(["sh", "-c", "echo started; echo; echo 'Enter command: <target>|all'; echo 'Command reply for stream 0: ret:0 res:'; echo failed >&2"]).wait()
+            # A thread passes each line on, to the container log first and then to the file. What ffmpeg says about an order for a badge stays out.
             for _ in range(100):
                 if runtime.LOG.exists() and runtime.LOG.read_text().count("\n") == 2:
                     break

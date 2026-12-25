@@ -6,11 +6,15 @@ import os
 import re
 import socket
 import socketserver
+import sys
 import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from urllib.parse import urlsplit
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # python -I leaves the script directory out
+from camera_events import motion
 
 ASSETS = Path(__file__).resolve().parent
 CONTROL = "/run/control/control.sock"
@@ -18,13 +22,15 @@ MEDIA = "http://127.0.0.1:8888/"
 MEDIA_KEY = os.environ.get("NESTUNIFI_HLS_KEY", "")
 # Host names the owner reaches this page by, for example behind an own reverse proxy.
 NAMES = {name.strip().lower() for name in os.environ.get("NESTUNIFI_HOSTNAMES", "").split(",") if name.strip()}
-ACTIONS = {"list", "discover", "test", "rename", "add", "profile", "password", "remove", "pause", "view", "motiontest", "mix", "mixadd", "mixdoorbell",
+ACTIONS = {"list", "discover", "test", "rename", "add", "profile", "password", "remove", "pause", "view", "motiontest", "mix", "mixadd", "mixdoorbell", "indicators",
            "castlist", "cast", "caststop", "setup", "client", "project", "consent", "code", "backup", "restore", "notify", "notifytest", "diagnose"}
 # Google returns the browser to /oauth2callback with the code in the query. The page itself hands it in.
 STATIC = {"/": ("index.html", "text/html; charset=utf-8"), "/oauth2callback": ("index.html", "text/html; charset=utf-8"),
           "/app.css": ("app.css", "text/css"), "/app.js": ("app.js", "text/javascript")}
 for asset in (ASSETS / "assets").glob("*.svg"):
     STATIC["/assets/" + asset.name] = ("assets/" + asset.name, "image/svg+xml")
+for asset in (ASSETS / "assets").glob("badge-*.png"):  # The same pictures the mixer puts in a stream.
+    STATIC["/assets/" + asset.name] = ("assets/" + asset.name, "image/png")
 STATIC["/assets/hls.light.min.js"] = ("assets/hls.light.min.js", "text/javascript")
 LIVE = re.compile(r"/live/(cam-[a-z0-9-]+|mix)/([A-Za-z0-9_-]+\.(?:m3u8|ts))")
 # A cast device plays a stream only when any website may read it. So it gets an address of its own that holds a
@@ -33,6 +39,9 @@ CAST = re.compile(r"/cast/(cam-[a-z0-9-]+|mix)/([0-9a-f]{64})/([A-Za-z0-9_-]+\.(
 # Every camera has a private listener inside the container, numbered 1 to 254, that gives its latest image.
 STILL = re.compile(r"/snapshot/([1-9]\d{0,2})\.jpg(?:\?\d{1,16})?")
 STILL_SOURCE = "http://127.0.0.%d/trigger/snapshot"
+# Whether these cameras see motion or hear sound now. The page asks every few seconds, so this passes the worker by:
+# that handles one request at a time.
+ACTIVITY = re.compile(r"/activity/([1-9]\d{0,2}(?:,[1-9]\d{0,2}){0,253})")
 direct = urllib.request.build_opener(urllib.request.ProxyHandler({}))  # The media server is in this container.
 
 
@@ -121,6 +130,11 @@ class Handler(BaseHTTPRequestHandler):
         except OSError:  # The camera is not running.
             self.reply(502, {})
 
+    def activity(self, numbers):
+        seen = {number: motion("127.0.0.%d" % number) or {} for number in numbers if number <= 254}
+        self.reply(200, {number: {"motion": bool(now.get("active")), "sound": bool(now.get("sound"))}
+                         for number, now in seen.items()})
+
     def do_GET(self):
         if not self.local():
             return self.refuse()
@@ -135,6 +149,9 @@ class Handler(BaseHTTPRequestHandler):
         match = STILL.fullmatch(self.path)
         if match and int(match[1]) <= 254:
             return self.still(int(match[1]))
+        match = ACTIVITY.fullmatch(self.path)
+        if match:
+            return self.activity({int(number) for number in match[1].split(",")})
         path = urlsplit(self.path).path
         if path not in STATIC or (path != self.path and path != "/oauth2callback"):
             return self.reply(404, {})

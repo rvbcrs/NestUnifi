@@ -29,6 +29,8 @@ log_lock = threading.Lock()
 # What the bridge prints when a camera's video session changes. "live" and "renewing" mean there is video.
 SESSION = re.compile(r'session state changed camera=(?:"([^"]*)"|(\S+)) state=(\w+)')
 VIDEO = ("live", "renewing")
+# What ffmpeg answers to every order for a badge or a close-up. It would push the lines that matter out of the log.
+ANSWER = re.compile(r"\s*$|Enter command: |Command reply for ")
 sessions = {}  # Per camera, by its name in the bridge: the state, since when there is video, how often it stopped.
 GROUP = "239.255.255.250"
 stopping = False
@@ -79,6 +81,8 @@ def follow(proc, heard=None):
     def run():
         with proc.stdout:
             for line in proc.stdout:
+                if ANSWER.match(line):
+                    continue
                 try:  # Whatever happens here, keep reading: a full pipe would stop the service.
                     sys.stdout.write(line)
                     sys.stdout.flush()
@@ -161,7 +165,8 @@ def device_config(cam):
     picture = "" if device.pop("mix", None) else "-video"
     device["streams"] = [dict(stream, sound=urlsplit(stream["rtsp"]).path, rtsp=stream["rtsp"] + picture)
                          for stream in device["streams"]]
-    device.pop("doorbell", None)
+    for ours in ("doorbell", "sound", "icons"):  # What the mixer has to know, not the camera server.
+        device.pop(ours, None)
     name = device.pop("display_name", cam["name"])
     device.update(name=name, ports={"soap": 80, "rtsp": 554})
     return {"server": {"discovery": True}, "web": {"enabled": False}, "devices": [device]}

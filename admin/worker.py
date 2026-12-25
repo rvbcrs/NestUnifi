@@ -55,7 +55,7 @@ MAX_REQUEST = 256 * 1024  # A backup is the largest request.
 FAMILIES = {"CAMERA": "Nest Cam", "DOORBELL": "Nest Doorbell", "DISPLAY": "Nest Hub"}
 # What a restored configuration keeps of the backup.
 GOOGLE_KEYS = {"client_id", "client_secret", "project_id", "redirect_uri", "pubsub_subscription", "service_account_key"}
-DEVICE_KEYS = {"name", "display_name", "kind", "uuid", "mac", "serial", "ports", "info", "auth", "streams", "paused", "mix", "doorbell"}
+DEVICE_KEYS = {"name", "display_name", "kind", "uuid", "mac", "serial", "ports", "info", "auth", "streams", "paused", "mix", "doorbell", "sound", "icons"}
 # Each file in a backup, with the user the services read it as.
 BACKUP = {"bridge/config.yaml": (BRIDGE, 10001), "bridge/tokens.json": (TOKENS, 10001),
           "bridge/" + KEY_FILE: (BRIDGE.parent / KEY_FILE, 10001), "media/mediamtx.yml": (MEDIA, 10002),
@@ -331,7 +331,8 @@ def status():
                 "username": cam["auth"]["username"], "kind": cam.get("kind", kind_from_name(cam["name"])),
                 "model": cam["info"]["model"], "live": live,
                 "parts": [names[part] for part in cam["mix"] if part in names] if "mix" in cam else None,
-                "doorbell": cam.get("doorbell"),
+                "doorbell": cam.get("doorbell"), "sound": cam.get("sound", "normal"), "icons": bool(cam.get("icons")),
+                "rtsp": "rtsp://%s:554/%s" % (addr, stream_path(cam)) if addr and not paused else None,
                 "since": seen.get("since") if live else None, "drops": seen.get("drops", 0),
                 "width": profile["width"], "height": profile["height"], "motion": motion(private),
                 # The web process fetches the still from the camera's private listener, which it finds by this number.
@@ -389,12 +390,29 @@ def on_demand(*args):
             "runOnDemandStartTimeout": "40s", "runOnDemandCloseAfter": "10s"}
 
 
-JOINED = on_demand("$MTX_PATH", "$MTX_PATH")  # The same for every camera. The media server fills in its name, which holds no space.
+JOINED = on_demand("$MTX_PATH", "$MTX_PATH")  # For every camera without events. The media server fills in its name, which holds no space.
 
 
-def mix_route(target, cams, doorbell, bridge):
-    """Build the on-demand command exclusively from validated camera paths and a private listener."""
-    args = [target, *[stream_path(cam) for cam in cams]]
+def watching(cams, bridge):
+    """Where the mixer reports the sound it hears and asks for what each camera sees, and how well it has to listen."""
+    addresses = motion_addresses(bridge)
+    return [arg for tile, cam in enumerate(cams) if cam["mac"].lower() in addresses
+            for arg in ("--watch", str(tile), addresses[cam["mac"].lower()], cam.get("sound", "normal"))]
+
+
+def camera_route(cam, bridge):
+    path, st = stream_path(cam), cam["streams"][0]
+    watch = watching([cam], bridge)
+    if not watch:
+        return dict(JOINED)
+    return on_demand(path, path, *watch, *(["--icons", str(st["width"]), str(st["height"])] if cam.get("icons") else []))
+
+
+def mix_route(target, cams, doorbell, bridge, icons=False):
+    """Build the on-demand command exclusively from validated camera paths and private listeners."""
+    args = [target, *[stream_path(cam) for cam in cams], *watching(cams, bridge)]
+    if icons:
+        args += ["--icons", *map(str, mixer.size(len(cams), doorbell is not None))]
     if doorbell is not None:
         index = next((i for i, cam in enumerate(cams) if cam["uuid"] == doorbell
                       and cam.get("kind", kind_from_name(cam["name"])) == "DOORBELL"), None)
@@ -427,7 +445,7 @@ def start_mix(path, media):
 
 def set_mix_layout(cam, cams, media, bridge, doorbell):
     path = stream_path(cam)
-    media["paths"][path] = mix_route(path, cams, doorbell, bridge)
+    media["paths"][path] = mix_route(path, cams, doorbell, bridge, cam.get("icons"))
     cam.pop("doorbell", None)
     if doorbell is not None:
         cam["doorbell"] = doorbell
@@ -494,7 +512,7 @@ def add_configs(bridge, onvif, media, dev, label, password):
            "serial": mac.replace(":", ""), "ports": {"soap": 18080+index, "rtsp": 18553+index},
            "info": product_info(info, dev["type"]), "auth": dict(auth), "streams": [profile]}
     onvif["devices"].append(cam)
-    paths[path] = dict(JOINED)
+    paths[path] = camera_route(cam, bridge)
     publisher = None if old_path else urlsplit(bridge["media"]["rtsp_base_url"]).username
     copied_publish = False
     for user in media["authInternalUsers"]:
@@ -555,7 +573,7 @@ def recover():
         else:
             replace(Path(path), data)
     # A restored camera may have been offline before; waiting for it would keep every request failing.
-    cam = None if job["action"] in ("add", "mixadd", "mixdoorbell", "remove", "restore", "pause") else camera(read(ONVIF), job["camera"]["uuid"])
+    cam = None if job["action"] in ("add", "mixadd", "mixdoorbell", "indicators", "remove", "restore", "pause") else camera(read(ONVIF), job["camera"]["uuid"])
     ready(cam)
     if job["action"] == "password":
         confirm_reader(cam, job["camera"]["auth"]["password"])
@@ -587,6 +605,29 @@ def change(action, req, live=None):
         if (st["width"], st["height"]) == (live["width"], live["height"]):
             return {"name": label}
         st.update(width=live["width"], height=live["height"])
+        if cam.get("icons"):  # The mixer makes the picture in this size.
+            media = read(MEDIA)
+            before[str(MEDIA)] = copy.deepcopy(media)
+            media["paths"][stream_path(cam)] = camera_route(cam, read(BRIDGE))
+    elif action == "indicators":
+        # How well to listen at a camera, and whether its picture itself shows the badges for motion and sound.
+        cam = camera(onvif, req.get("id"))
+        label, former = display(cam), dict(cam)
+        level, icons = req.get("sound", "normal"), req.get("icons") is True
+        if not isinstance(level, str) or level not in mixer.LEVELS:
+            raise Problem("Kies hoe gevoelig NestUnifi naar deze camera luistert.")
+        events = read(BRIDGE)
+        if icons and not watching(mix_parts(onvif, cam["mix"]) if "mix" in cam else [cam], events):
+            raise Problem("Rond eerst stap 2 van de installatie af. Zonder Google-meldingen is er niets om te tonen.")
+        for name, value, usual in (("sound", level, "mix" in cam or level == "normal"), ("icons", icons, not icons)):
+            cam.pop(name, None)
+            if not usual:
+                cam[name] = value
+        if cam == former:
+            return {"name": label}
+        media = read(MEDIA)
+        before[str(MEDIA)] = copy.deepcopy(media)
+        prepare(media, events, onvif["devices"])  # The mixes this camera is in listen to it as well.
     elif action == "rename":
         cam = camera(onvif, req.get("id"))
         if display(cam) == label:
@@ -658,7 +699,7 @@ def change(action, req, live=None):
         if media is not None:
             replace(MEDIA, media)
         replace(ONVIF, onvif)
-        ready(None if action in ("remove", "pause") or (action == "mixdoorbell" and cam.get("paused")) else cam)
+        ready(None if action in ("remove", "pause") or (action in ("mixdoorbell", "indicators") and cam.get("paused")) else cam)
         if action == "password":
             confirm_reader(cam, former)
         if action == "add":
@@ -720,14 +761,17 @@ def fit_profiles(done):
             change("profile", {"id": uid}, live)
 
 
-def prepare(media, bridge):
+def prepare(media, bridge, devices):
     """Give the media server what sound and a camera mix need: the paths, the bridge's right to publish the sound, a
-    user for the mixer and every camera login's right to read the path with sound. Tells whether anything was missing."""
+    user for the mixer and every camera login's right to read the path with sound. Tells whether anything changed."""
     before = copy.deepcopy(media)
     for path in (VIDEO, SOUND):
         media["paths"].setdefault(path, {})
     cameras = [path for path in media["paths"] if re.fullmatch(r"cam-[a-z0-9-]+", path) and not re.fullmatch(MIXES[1:], path)]
     media["paths"].update((path, dict(JOINED)) for path in cameras)
+    for cam in devices:
+        media["paths"][stream_path(cam)] = camera_route(cam, bridge) if "mix" not in cam else mix_route(
+            stream_path(cam), mix_parts({"devices": devices}, cam["mix"]), cam.get("doorbell"), bridge, cam.get("icons"))
     publisher = urlsplit(bridge["media"]["rtsp_base_url"]).username
     users = media["authInternalUsers"]
     for user in users:
@@ -836,7 +880,7 @@ def bootstrap():
              "srt": False, "moq": False, "hls": True, "hlsVariant": "mpegts",
              "hlsAlwaysRemux": False, "hlsMuxerCloseAfter": "60s", "hlsAllowOrigins": [],
              "hlsCDNSecret": secrets.token_hex(32), "paths": {}}
-    prepare(media, bridge)
+    prepare(media, bridge, [])
     for path, uid, value in [(MEDIA, 10002, media), (ONVIF, 0, None), (SETUP, 0, None), (BRIDGE, 10001, bridge)]:
         path.parent.mkdir(parents=True, exist_ok=True)
         os.chown(path.parent, uid, uid)
@@ -937,8 +981,11 @@ def setup(action, req):
                 made = google_api.provision(token["access_token"], google["client_id"], known)
                 if made["key"]:
                     replace(key_path, made["key"], 10001)
-                enable_events(bridge, read(ONVIF)["devices"], made["subscription"], KEY_FILE)
+                devices, media = read(ONVIF)["devices"], read(MEDIA)
+                enable_events(bridge, devices, made["subscription"], KEY_FILE)
                 replace(BRIDGE, bridge)
+                if prepare(media, bridge, devices):  # From now on the mixer has somewhere to report sound.
+                    replace(MEDIA, media)
                 replace(SETUP, dict(kept, topic=made["topic"]))
             else:
                 if not token.get("refresh_token"):
@@ -1177,20 +1224,18 @@ def restored(files):
             or not all(path in (VIDEO, SOUND, MIX) or re.fullmatch(r"cam-[a-z0-9-]+", path) for path in paths)
             # The mixer's password becomes part of a command line.
             or not all(re.fullmatch(r"[0-9a-f]{48}", u["pass"]) for u in users if u["user"] == MIXER)
-            or not all(c.get("paused", True) is True for c in devices)
+            or not all(c.get("paused", True) is True and c.get("icons", True) is True and c.get("sound", "off") in mixer.LEVELS
+                       and all(type(c["streams"][0][side]) is int for side in ("width", "height")) for c in devices)
             or any("doorbell" in c for c in plain.values())
             or {stream_path(c) for c in plain.values()} != published or not published <= paths.keys()
             or not all(re.fullmatch(MIXES[1:], stream_path(c)) and stream_path(c) in paths and isinstance(c["mix"], list)
                        and 2 <= len(c["mix"]) <= 4 and all(text(part) and part in plain for part in c["mix"])
                        for c in mixes)):
         raise TypeError
-    for cam in mixes:
-        cams = mix_parts(onvif, cam["mix"])
-        paths[stream_path(cam)] = mix_route(stream_path(cam), cams, cam.get("doorbell"), bridge)
     bridge = dict(read(BRIDGE), google=google, media={"rtsp_base_url": base.geturl()}, cameras=cameras,
                   events={"onvif": bool(bridge.get("events", {}).get("onvif"))})
     media = dict(read(MEDIA), authInternalUsers=users, paths=paths)
-    prepare(media, bridge)  # A backup from before the camera mix.
+    prepare(media, bridge, devices)  # The commands, and what a backup from before the camera mix lacks.
     return bridge, media, {"devices": devices}
 
 
@@ -1240,7 +1285,7 @@ def dispatch(req):
         return view(req)
     if action in ("castlist", "cast", "caststop"):
         return casting(action, req)
-    if action in ("add", "mixadd", "mixdoorbell", "rename", "profile", "password", "remove", "pause"):
+    if action in ("add", "mixadd", "mixdoorbell", "rename", "profile", "password", "remove", "pause", "indicators"):
         return change(action, req)
     if action == "diagnose":
         return diagnose()
@@ -1284,7 +1329,7 @@ if __name__ == "__main__":
     bootstrap()
     recover()
     media = read(MEDIA)
-    if prepare(media, read(BRIDGE)):  # An installation from before the camera mix.
+    if prepare(media, read(BRIDGE), read(ONVIF)["devices"]):  # An installation from before what this version adds.
         replace(MEDIA, media)
     CONTROL.parent.mkdir(mode=0o711, exist_ok=True)
     CONTROL.parent.chmod(0o711)

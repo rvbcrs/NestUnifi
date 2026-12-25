@@ -26,6 +26,9 @@ const maxPullPoints = 16
 const queueLimit = 192
 const subscriptionLife = 5 * time.Minute
 const testMotion = 5 * time.Second
+
+// The mixer repeats a sound every two seconds while it lasts. It counts as going on until this long after the last.
+const soundHold = 6 * time.Second
 const eventCaps = `<tev:Capabilities WSPullPointSupport="true" WSSubscriptionPolicySupport="false" WSPausableSubscriptionManagerInterfaceSupport="false" MaxPullPoints="16" PersistentNotificationStorage="false"/>`
 
 type motionTopic struct{ path, field, rule string }
@@ -180,10 +183,11 @@ func (s *Server) ServeTrigger(ctx context.Context, ln net.Listener) error {
 		}
 		w.WriteHeader(http.StatusOK)
 	})
-	// The motion level stays up while detections follow each other. The bridge names each one here.
+	// The motion level stays up while detections follow each other. The bridge names each one here, and the mixer
+	// a sound: Google does not report those.
 	mux.HandleFunc("POST /trigger/event", func(w http.ResponseWriter, r *http.Request) {
 		kind := r.URL.Query().Get("kind")
-		if kind != "motion" && kind != "person" && kind != "chime" {
+		if kind != "motion" && kind != "person" && kind != "chime" && kind != "sound" {
 			http.Error(w, "invalid kind", 400)
 			return
 		}
@@ -202,6 +206,7 @@ func (s *Server) ServeTrigger(ctx context.Context, ln net.Listener) error {
 		e.mu.Lock()
 		state := struct {
 			Active    bool              `json:"active"`
+			Sound     bool              `json:"sound"`
 			Last      string            `json:"last"`
 			Detected  map[string]string `json:"detected"`
 			Listeners int               `json:"listeners"` // recorders subscribed to this camera's motion
@@ -215,6 +220,7 @@ func (s *Server) ServeTrigger(ctx context.Context, ln net.Listener) error {
 			state.Detected[kind] = stamp(at)
 		}
 		now := time.Now()
+		state.Sound = now.Sub(e.detected["sound"]) < soundHold
 		for _, p := range e.points {
 			if now.Before(p.expires) {
 				state.Listeners++

@@ -53,6 +53,16 @@ class Routes(unittest.TestCase):
             self.assertEqual(self.request("POST", "/api/" + gone, "{}", **self.browser)[0], 404, gone)
         self.assertEqual(Worker.seen, [{"action": "list", "origin": "http://" + self.host}])
 
+    def test_page_learns_what_the_cameras_see_and_hear_without_the_worker(self):
+        known = {"127.0.0.3": {"active": True, "sound": False, "viewers": 2}, "127.0.0.12": {"active": False, "sound": True}}
+        with patch.object(web, "motion", known.get):
+            status, answer = self.request("GET", "/activity/3,12,200,999")
+        self.assertEqual((status, json.loads(answer)), (200, {"3": {"motion": True, "sound": False},
+            "12": {"motion": False, "sound": True}, "200": {"motion": False, "sound": False}}))
+        for wrong in ("/activity/", "/activity/0", "/activity/3,", "/activity/3,x", "/activity/127.0.0.3"):
+            self.assertEqual(self.request("GET", wrong)[0], 404, wrong)
+        self.assertEqual(Worker.seen, [])
+
     def test_google_return_address_serves_the_page(self):
         page = self.request("GET", "/")[1]
         self.assertEqual(self.request("GET", "/oauth2callback?state=s&code=4%2Fabc"), (200, page))

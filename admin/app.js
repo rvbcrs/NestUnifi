@@ -46,8 +46,56 @@ function when(stamp) {
 function motionText(motion) {
   return !motion ? "" : motion.active ? "beweging nu" : motion.last ? "beweging " + when(motion.last) : "";
 }
+// The cameras whose motion and sound belong to what is shown: the camera itself, or those in a mix.
+function parts(cam) {
+  return cam.trial ? devices.filter(c => cam.trial.ids.includes(c.id)) : cam.parts ? devices.filter(c => cam.parts.includes(c.name)) : [cam];
+}
+let activity = {}, asking = false;
+function badges(cam) {
+  const node = make("div", undefined, "badges");
+  node.dataset.cameras = parts(cam).filter(c => c.still).map(c => c.still.match(/\d+/)[0]).join(",");
+  for (const [kind, title] of [["sound", "Geluid"], ["motion", "Beweging"]]) {
+    const img = make("img");
+    img.src = "/assets/badge-" + kind + ".png";
+    img.alt = img.title = title;
+    img.dataset.kind = kind;
+    node.append(img);
+  }
+  return node;
+}
+function showActivity() {
+  for (const node of document.querySelectorAll(".badges"))
+    for (const img of node.children) img.hidden = !node.dataset.cameras.split(",").some(n => activity[n]?.[img.dataset.kind]);
+}
+setInterval(async () => {
+  const cameras = new Set([...document.querySelectorAll(".badges")].flatMap(node => node.dataset.cameras.split(",").filter(Boolean)));
+  if (asking || document.hidden || !cameras.size || (el("overview").hidden && !el("modal").open)) return;
+  asking = true;
+  try {
+    const r = await fetch("/activity/" + [...cameras].join(","));
+    activity = r.ok ? await r.json() : {};
+  } catch { activity = {}; }
+  asking = false;
+  showActivity();
+}, 3000);
+const switching = new Set();
+async function power(cam) {
+  if (switching.has(cam.id)) return;
+  switching.add(cam.id);
+  renderDevices();
+  message("notice", cam.name + (cam.paused ? " aanzetten…" : " uitzetten…"));
+  let result;
+  try {
+    await api("pause", {id: cam.id, paused: !cam.paused});
+    result = [cam.name + (cam.paused ? " staat aan. Protect vindt " + (cam.parts ? "het beeld" : "de camera") + " vanzelf terug."
+      : " staat uit. In Protect staat " + (cam.parts ? "het beeld" : "de camera") + " als offline.")];
+  } catch (e) { result = [e.message, true]; }
+  switching.delete(cam.id);
+  await refresh().catch(e => { result = [e.message, true]; });
+  message("notice", ...result);
+}
 function renderDevices() {
-  const list = el("devices"), withStills = devices.some(c => c.still && c.live);
+  const list = el("devices"), withStills = devices.some(c => c.still && c.live), held = document.activeElement?.dataset?.power;
   list.replaceChildren();
   for (const cam of devices.filter(c => !filter || c.kind === filter)) {
     const row = make("article", undefined, "device");
@@ -63,7 +111,7 @@ function renderDevices() {
     open.className = "stream-link";
     open.setAttribute("aria-label", "Livebeeld van " + cam.name);
     const footer = make("div", undefined, "device-footer");
-    const liveStatus = cam.paused ? "Gepauzeerd" : cam.live === null ? "Beeldstatus onbekend" : cam.live ? "Livebeeld beschikbaar" : "Geen bronbeeld";
+    const liveStatus = switching.has(cam.id) ? "Bezig…" : cam.paused ? "Uit" : cam.live === null ? "Beeldstatus onbekend" : cam.live ? "Livebeeld beschikbaar" : "Geen bronbeeld";
     const status = make("span", liveStatus, "status" + (cam.live ? " online" : ""));
     status.title = cam.online ? "ONVIF actief" : "ONVIF offline";
     const play = make("span", undefined, "play-hint");
@@ -73,7 +121,15 @@ function renderDevices() {
     setup.setAttribute("aria-label", setup.title);
     setup.className = "icon-button setup";
     setup.append(icon("gear-six"));
-    footer.append(status, play);
+    const toggle = button("", () => power(cam));
+    toggle.className = "switch";
+    toggle.dataset.power = cam.id;
+    toggle.title = cam.name + (cam.paused ? " aanzetten" : " uitzetten");
+    toggle.setAttribute("role", "switch");
+    toggle.setAttribute("aria-checked", String(!cam.paused));
+    toggle.setAttribute("aria-label", cam.name + " doorgeven aan je netwerk");
+    toggle.setAttribute("aria-busy", String(switching.has(cam.id)));
+    footer.append(toggle, status, play);
     if (cam.live && !cam.paused) {
       const share = button("", () => castTo(cam));
       share.title = cam.name + " casten naar een scherm";
@@ -101,9 +157,12 @@ function renderDevices() {
         frame.append(still);
       }
       row.prepend(frame);
+      if (cam.live) row.append(badges(cam));
     }
     list.append(row);
   }
+  if (held) [...list.querySelectorAll("[data-power]")].find(node => node.dataset.power === held)?.focus();
+  showActivity();
   for (const btn of el("filters").children) btn.setAttribute("aria-pressed", String(btn.value === filter));
 }
 // What Google's answer about the stored link means, and which setup step repairs it.
@@ -262,11 +321,15 @@ async function watch(cam, reconnect = true) {
   const retry = button("Opnieuw proberen", () => watch(cam));
   retry.className = "quiet retry";
   retry.hidden = true;
-  el("fields").append(media, retry);
+  const stage = make("div", undefined, "stage");
+  stage.append(media);
+  if (!(cam.parts && cam.icons)) stage.append(badges(cam));  // Else the picture itself has them.
+  el("fields").append(stage, retry);
+  showActivity();
   function failed(text) {
     if (epoch !== modalEpoch || video !== media) return;
     stopPlayback();
-    media.hidden = true;
+    stage.hidden = true;
     retry.hidden = false;
     message("modalMessage", text || (sound ? "Het samengestelde beeld is gestopt." : "De bridge ontvangt geen video van " + cam.name + ". Controleer het livebeeld van dit apparaat in Google Home."), true);
   }
@@ -334,7 +397,7 @@ function settings(cam) {
     ring.prepend(icon("bell"));
     el("fields").append(ring);
   }
-  if (cam.paused) el("fields").append(make("p", cam.parts ? "Dit samengestelde beeld is gepauzeerd en niet zichtbaar in je netwerk." : "Deze camera is gepauzeerd. NestUnifi vraagt Google geen beeld van haar en ze is niet zichtbaar in je netwerk."));
+  if (cam.paused) el("fields").append(make("p", cam.parts ? "Dit samengestelde beeld staat uit en is niet zichtbaar in je netwerk. Naam, adres en wachtwoord blijven bewaard." : "Deze camera staat uit. NestUnifi vraagt Google geen beeld van haar en ze is niet zichtbaar in je netwerk. Naam, adres en wachtwoord blijven bewaard."));
   if (cam.since) el("fields").append(make("p", "Beeld sinds " + when(cam.since * 1000) + (cam.drops ? " · " + cam.drops + (cam.drops === 1 ? " onderbreking" : " onderbrekingen") + " sinds NestUnifi startte." : " zonder onderbreking.")));
   if (cam.motion) el("fields").append(make("p", cam.motion.viewers && cam.motion.listeners ? "Een recorder haalt het beeld op en luistert naar bewegingsmeldingen."
     : cam.motion.viewers ? "Een recorder haalt het beeld op, maar luistert niet naar bewegingsmeldingen."
@@ -345,8 +408,9 @@ function settings(cam) {
     : cam.motion.last ? "Laatste beweging: " + when(cam.motion.last) + "."
     : "Sinds deze virtuele camera startte, kwam er nog geen beweging binnen. Ziet Google Home wel beweging? Controleer dan in stap 3 van de installatie of het Pub/Sub-topic in je Device Access-project staat."));
   for (const [title, symbol, action] of [["Naam wijzigen", "pencil-simple", rename], ["Wachtwoord wijzigen", "key", rotate],
-      ...(cam.paused ? [["Hervatten", "play", pause]] : [["Stream testen", "waveform", test],
-        ...(cam.motion ? [["Testbeweging sturen", "broadcast", motionTest]] : []), ["Pauzeren", "pause", pause]]),
+      ...(parts(cam).some(c => c.motion) && !cam.paused ? [["Beweging en geluid", "bell", indicators]] : []),
+      ...(cam.rtsp ? [["RTSP-adres", "video-camera", rtsp]] : []),
+      ...(cam.paused ? [] : [["Stream testen", "waveform", test], ...(cam.motion ? [["Testbeweging sturen", "broadcast", motionTest]] : [])]),
       ["Verwijderen", "x", removeCamera]]) {
     const btn = button(title, () => action(cam));
     btn.className = "action-option";
@@ -391,17 +455,32 @@ function rename(cam) {
   field.select();
   onSubmit("Opslaan", () => api("rename", {id: cam.id, name: field.value, previous: cam.name}));
 }
-function pause(cam) {
-  modal(cam.paused ? "Camera hervatten" : "Camera pauzeren");
-  el("fields").append(make("strong", cam.name));
-  if (cam.parts) el("fields").append(make("p", cam.paused
-    ? "NestUnifi zet dit samengestelde beeld terug in je netwerk, met hetzelfde adres en wachtwoord. Protect vindt het vanzelf terug."
-    : "NestUnifi haalt dit samengestelde beeld uit je netwerk. In Protect staat het als offline tot je het hervat. De camera’s zelf blijven werken."));
-  else el("fields").append(make("p", cam.paused
-    ? "NestUnifi vraagt Google weer om het beeld van deze camera en zet haar terug in je netwerk, met hetzelfde adres en wachtwoord. Protect vindt haar vanzelf terug."
-    : "NestUnifi vraagt Google dan geen beeld meer van deze camera en haalt haar uit je netwerk. In Protect staat ze als offline tot je haar hervat. Naam, adres en wachtwoord blijven bewaard."),
-    make("p", "De gedeelde videobridge herstart kort, dus de andere camera’s haperen even."));
-  onSubmit(cam.paused ? "Hervatten" : "Pauzeren", () => api("pause", {id: cam.id, paused: !cam.paused}));
+// The same stream a recorder reads, for any other program.
+function rtsp(cam) {
+  modal("RTSP-adres");
+  el("fields").append(make("strong", cam.name),
+    make("p", "Met dit adres opent een ander programma in je netwerk deze camera, bijvoorbeeld VLC, Home Assistant of Frigate."), copyable(cam.rtsp),
+    make("p", "Gebruikersnaam: " + cam.username + ". Het wachtwoord is het camerawachtwoord dat je ook in Protect invult. Vraagt je programma er niet om, zet beide dan in het adres:"),
+    make("p", cam.rtsp.replace("://", "://" + cam.username + ":wachtwoord@")),
+    make("p", "Kies TCP als je programma naar het transport vraagt. Het adres werkt zolang de camera aan staat, maar niet vanaf het systeem waarop NestUnifi zelf draait."));
+}
+function indicators(cam) {
+  modal("Beweging en geluid");
+  const label = make("label", "Geluid herkennen"), level = make("select"), row = make("label", undefined, "pick"), icons = make("input");
+  label.htmlFor = level.id = "soundLevel";
+  for (const [value, title] of [["off", "Uit"], ["low", "Alleen harde geluiden"], ["normal", "Normaal"], ["high", "Ook zachte geluiden"]]) level.add(new Option(title, value));
+  level.value = cam.sound;
+  icons.type = "checkbox";
+  icons.checked = cam.icons;
+  row.append(icons, "Iconen in het beeld zelf zetten");
+  el("fields").append(make("strong", cam.name), make("p", "Op deze pagina verschijnt een icoon in het beeld zolang er beweging of geluid is. Beweging meldt Google, en dat komt soms enkele seconden later. Geluid hoort NestUnifi zelf, zolang een recorder of kijker de camera opvraagt."));
+  if (cam.parts) el("fields").append(make("p", "Hoe gevoelig NestUnifi luistert, kies je bij de camera’s in dit beeld."));
+  else el("fields").append(label, level);
+  el("fields").append(row, make("p", "Met iconen in het beeld zelf staan ze ook in Protect en in je opnames. " + (cam.parts
+    ? "Dat kost bij een samengesteld beeld weinig extra."
+    : "NestUnifi moet het beeld dan steeds opnieuw coderen. Dat kost veel rekenkracht zolang Protect opneemt, dus zet het alleen aan bij camera’s waar je het nodig hebt.")),
+    make("p", "Bij een wijziging van deze instelling maakt de recorder kort opnieuw verbinding."));
+  onSubmit("Opslaan", () => api("indicators", {id: cam.id, sound: level.value, icons: icons.checked}));
 }
 function removeCamera(cam) {
   modal("Apparaat verwijderen");
@@ -473,7 +552,7 @@ el("dialogForm").onsubmit = async e => {
     const result = await submitAction();
     el("modal").close();
     message("notice", result.already ? "Dit apparaat is al toegevoegd."
-      : (result.removed ? "Verwijderd · " : result.paused ? "Gepauzeerd · " : result.paused === false ? "Hervat · " : "Opgeslagen · ") + result.name);
+      : (result.removed ? "Verwijderd · " : "Opgeslagen · ") + result.name);
     await refresh().catch(err => message("notice", err.message, true));
   } catch (err) { message("modalMessage", err.message, true); }
   finally { el("submit").disabled = el("close").disabled = el("cancel").disabled = false; }

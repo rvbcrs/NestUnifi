@@ -365,6 +365,61 @@ h2 {
 .setup img {
   width: 18px;
 }
+.switch {
+  position: relative;
+  z-index: 2;
+  flex: none;
+  width: 38px;
+  height: 22px;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: 99px;
+  background: #ffffff1b;
+}
+.switch::before {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: #c0bcd4;
+  transition: transform 0.15s;
+}
+/* The switch is smaller than a fingertip, so the area around it counts too. */
+.switch::after {
+  content: "";
+  position: absolute;
+  inset: -11px -8px;
+}
+.switch[aria-checked="true"] {
+  background: #8550ce;
+  border-color: #b385f1;
+}
+.switch[aria-checked="true"]::before {
+  background: #fff;
+  transform: translateX(16px);
+}
+.switch[aria-busy="true"] {
+  opacity: 0.53;
+  cursor: wait;
+}
+.stage {
+  position: relative;
+}
+.badges {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  display: flex;
+  gap: 6px;
+  pointer-events: none;
+}
+.badges img {
+  width: 28px;
+  height: 28px;
+}
 dialog {
   background: #232034;
   border: 1px solid #69547d;
@@ -399,6 +454,7 @@ dialog::backdrop {
 dialog p {
   color: var(--muted);
   font-size: 14px;
+  overflow-wrap: anywhere;
 }
 label {
   display: block;
@@ -599,7 +655,8 @@ video {
   }
 }
 @media (prefers-reduced-motion: reduce) {
-  * {
+  *,
+  *::before {
     transition: none !important;
   }
 }

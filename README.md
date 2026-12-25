@@ -85,8 +85,19 @@ De naam van de interface vind je met `ip -4 route show default`, achter het woor
   vanzelf terug. Het geluid van de mix loopt door. Dit werkt zodra de Google-meldingen zijn ingesteld en geldt
   ook voor het livebeeld en de opname in Protect. Bij een bestaande mix vind je dezelfde keuze onder het
   tandwiel van die camera.
-- **Pauzeren.** Een gepauzeerde camera vraagt geen beeld meer op bij Google en verdwijnt uit je netwerk, tot je
-  haar hervat. Naam, adres en wachtwoord blijven bewaard.
+- **Camera's aan en uit.** Met de schakelaar op elke kaart kies je welke camera's NestUnifi doorgeeft. Voor een camera
+  die uit staat, vraagt NestUnifi geen beeld op bij Google, en ze verdwijnt uit je netwerk; Protect toont haar als
+  offline en neemt niet op. Naam, adres en wachtwoord blijven bewaard. De Nest-camera zelf blijft werken in Google
+  Home. Bij het schakelen haperen de andere camera's even.
+- **Iconen voor beweging en geluid.** De beheerpagina toont een icoon in het beeld zolang er beweging of geluid is. Dit
+  werkt zodra de Google-meldingen zijn ingesteld. Beweging meldt Google. Geluid meet NestUnifi zelf, omdat Google die
+  melding in januari 2027 beëindigt: het vergelijkt het geluid met wat bij die camera gewoon is, zolang een recorder
+  of kijker haar opvraagt. Kies onder het tandwiel van een camera bij *Beweging en geluid* hoe gevoelig dat is, en of de iconen ook in
+  het beeld zelf komen, dus ook in Protect en in je opnames. Dat laatste kost bij een gewone camera veel rekenkracht,
+  omdat NestUnifi haar beeld dan steeds opnieuw codeert; bij een samengesteld beeld scheelt het weinig.
+- **RTSP.** Elke camera die aan staat, is ook met RTSP te openen, bijvoorbeeld in VLC, Home Assistant of Frigate. Het
+  adres staat onder het tandwiel van de camera bij *RTSP-adres*. Log in met de gebruikersnaam en het wachtwoord van de
+  camera.
 - **Een probleem melden.** Onder het tandwiel download je een diagnosebestand met de versie, de toestand van elk
   onderdeel en de laatste logregels. Wachtwoorden en sleutels staan er niet in; namen en netwerkadressen van je
   camera's wel.

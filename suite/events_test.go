@@ -52,6 +52,7 @@ func TestMotionPullPoints(t *testing.T) {
 	go first.ServeTrigger(ctx, ln)
 	motion := func() (state struct {
 		Active    bool
+		Sound     bool
 		Last      string
 		Detected  map[string]string
 		Listeners int
@@ -139,6 +140,15 @@ func TestMotionPullPoints(t *testing.T) {
 	}
 	if state := motion(); state.Detected["chime"] == "" || len(state.Detected) != 1 {
 		t.Fatal("detection kind not recorded", state)
+	}
+	if state := motion(); state.Sound {
+		t.Fatal("a chime is not a sound that goes on", state)
+	}
+	if trigger("event?kind=sound") != 200 {
+		t.Fatal("sound refused")
+	}
+	if state := motion(); !state.Sound || state.Active {
+		t.Fatal("sound not told apart from motion", state)
 	}
 	for _, state := range []string{"on", "on", "off"} {
 		if code := trigger("motion?state=" + state); code != 200 {
